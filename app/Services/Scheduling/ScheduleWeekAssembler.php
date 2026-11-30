@@ -6,6 +6,7 @@ use App\Models\ActualShift;
 use App\Models\Employee;
 use App\Models\HumanityPosition;
 use App\Models\PublishedSchedule;
+use App\Models\Shift;
 use App\Models\Store;
 use App\Models\TimeOff;
 use Carbon\CarbonImmutable;
@@ -110,6 +111,7 @@ class ScheduleWeekAssembler
             'availability' => $this->availability->forWeek($store, $roster, $weekStart, $settings),
             'time_off' => $this->timeOffDtos($store, $from, $to, $weekStart, $employeeIds),
             'published' => $this->publishedDto($store, $from),
+            'unpublished' => $this->unpublishedDto($store, $from, $to),
             'stats' => $this->shifts->stats($shiftDtos, count($employeeDtos), $laborCost),
             'overtime_employee_ids' => $this->shifts->overtimeEmployeeIds($shiftDtos, $overtimeThresholdMinutes),
             'conflicts' => $this->conflicts->pairsIn($assignments),
@@ -232,6 +234,28 @@ class ScheduleWeekAssembler
         }
 
         return $dtos;
+    }
+
+    /**
+     * What a publish would send to Humanity: drafts (removals included, which
+     * the grid cannot show) and parked shifts. `pending` shifts are already
+     * published and on their way, so they are not "unpublished".
+     *
+     * @return array{changes:int, removed:int, failed:int}
+     */
+    private function unpublishedDto(Store $store, string $from, string $to): array
+    {
+        $counts = Shift::withTrashed()
+            ->forStore((int) $store->id)
+            ->inDateRange($from, $to)
+            ->whereIn('sync_status', [Shift::SYNC_DRAFT, Shift::SYNC_PARKED])
+            ->get(['id', 'sync_status', 'deleted_at']);
+
+        return [
+            'changes' => $counts->count(),
+            'removed' => $counts->filter(fn (Shift $shift) => $shift->trashed())->count(),
+            'failed' => $counts->where('sync_status', Shift::SYNC_PARKED)->count(),
+        ];
     }
 
     private function publishedDto(Store $store, string $weekStart): ?array

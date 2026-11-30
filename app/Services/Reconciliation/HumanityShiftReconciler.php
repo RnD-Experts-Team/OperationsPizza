@@ -174,6 +174,16 @@ class HumanityShiftReconciler
         bool $dryRun,
         ReconciliationReport $report,
     ): void {
+        // Owed to Humanity: a draft not published yet, or a published edit a
+        // throttle held back. The local row is the newer intent, and "Humanity
+        // wins" here would silently undo a manager's unpublished changes. The
+        // next publish (or the retry sweep) makes Humanity match it instead.
+        if ($localShift->isAwaitingHumanitySync()) {
+            $report->skipped++;
+
+            return;
+        }
+
         $remoteHash = $this->fingerprint->forRemoteShift($remote, $timezone);
 
         if ($localShift->humanity_hash === $remoteHash) {

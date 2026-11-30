@@ -13,6 +13,7 @@ use App\Models\Store;
 use App\Services\Humanity\Dto\HumanityShiftResult;
 use App\Services\Humanity\FakeHumanityClient;
 use App\Services\Reconciliation\HumanityShiftReconciler;
+use App\Services\Humanity\PendingShiftSyncService;
 use App\Services\Scheduling\ShiftWriteService;
 use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -77,7 +78,7 @@ class HumanityShiftReconcilerTest extends TestCase
 
     private function createLocalShift(): Shift
     {
-        return app(ShiftWriteService::class)->create($this->store, [
+        $shift = app(ShiftWriteService::class)->create($this->store, [
             'employee_id' => 501,
             'shift_date' => '2026-08-04',
             'start_time' => '09:00',
@@ -85,6 +86,26 @@ class HumanityShiftReconcilerTest extends TestCase
             'label' => 'Morning',
             'shift_type' => 'morning',
         ]);
+
+        // Published, so Humanity has it and the reconciler follows it.
+        app(PendingShiftSyncService::class)->publishOne($shift->fresh());
+
+        return $shift->fresh();
+    }
+
+    public function test_a_draft_is_never_overwritten_by_humanity(): void
+    {
+        $shift = $this->createLocalShift();
+
+        // The manager reworks it, unpublished, while Humanity still has the
+        // published version. "Humanity wins" here would undo their work.
+        app(ShiftWriteService::class)->update($this->store, $shift, ['start_time' => '11:00', 'end_time' => '19:00']);
+
+        $report = $this->reconcile();
+
+        $this->assertSame(0, $report->updated);
+        $this->assertSame('11:00:00', $shift->fresh()->start_time);
+        $this->assertSame(Shift::SYNC_DRAFT, $shift->fresh()->sync_status);
     }
 
     public function test_an_unchanged_shift_is_left_alone(): void

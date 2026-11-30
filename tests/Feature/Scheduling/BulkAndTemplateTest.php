@@ -18,6 +18,7 @@ use App\Services\Scheduling\BulkOperationService;
 use App\Services\Scheduling\PublishedScheduleService;
 use App\Services\Scheduling\ScheduleTemplateService;
 use App\Services\Scheduling\ShiftWriteService;
+use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -188,36 +189,57 @@ class BulkAndTemplateTest extends TestCase
         $this->assertSame(2, Shift::query()->whereBetween('shift_date', ['2026-08-11', '2026-08-17'])->count());
     }
 
-    public function test_a_partial_failure_completes_with_errors_and_keeps_the_rest(): void
+    public function test_copy_week_only_writes_drafts(): void
+    {
+        $this->seedWeek('2026-08-04');
+
+        $operation = $this->runBulk(
+            app(BulkOperationService::class)->copyWeek($this->store, '2026-08-04', '2026-08-11', 'merge', null)
+        );
+
+        $this->assertSame(ScheduleBulkOperation::STATUS_COMPLETED, $operation->status);
+        $this->assertSame(
+            [Shift::SYNC_DRAFT],
+            Shift::query()->whereBetween('shift_date', ['2026-08-11', '2026-08-17'])->pluck('sync_status')->unique()->values()->all()
+        );
+        // Building a week costs Humanity nothing.
+        $this->assertCount(0, $this->humanity->shifts);
+    }
+
+    public function test_publishing_pushes_the_week_and_keeps_going_past_a_failure(): void
     {
         $this->seedWeek('2026-08-04');
 
         $operation = app(BulkOperationService::class)
-            ->copyWeek($this->store, '2026-08-04', '2026-08-11', 'merge', null);
+            ->publishWeek($this->store, CarbonImmutable::parse('2026-08-04'), null);
+
+        $this->assertSame('publish_week', $operation->type);
+        $this->assertSame(2, $operation->total_items);
 
         $this->humanity->failNext('createShift');
 
         $operation = $this->runBulk($operation);
 
-        // No rollback by design: a partial week beats deleting shifts people
-        // may already have seen.
+        // No rollback by design: the shifts that did go out stay out.
         $this->assertSame(ScheduleBulkOperation::STATUS_COMPLETED_WITH_ERRORS, $operation->status);
         $this->assertSame(1, $operation->succeeded_items);
         $this->assertSame(1, $operation->failed_items);
+        $this->assertCount(1, $this->humanity->shifts);
 
         $presented = app(BulkOperationService::class)->present($operation);
         $this->assertCount(1, $presented['items']);
         $this->assertNotNull($presented['items'][0]['error_message']);
         // The failed item names the person and slot so a manager can fix it.
         $this->assertNotNull($presented['items'][0]['employee_name']);
+        $this->assertSame('09:00', $presented['items'][0]['start_time']);
     }
 
-    public function test_retry_failed_reruns_only_the_failures(): void
+    public function test_retry_failed_pushes_only_the_failures(): void
     {
         $this->seedWeek('2026-08-04');
 
         $operation = app(BulkOperationService::class)
-            ->copyWeek($this->store, '2026-08-04', '2026-08-11', 'merge', null);
+            ->publishWeek($this->store, CarbonImmutable::parse('2026-08-04'), null);
 
         $this->humanity->failNext('createShift');
         $operation = $this->runBulk($operation);
@@ -229,7 +251,21 @@ class BulkAndTemplateTest extends TestCase
         $operation = $this->runBulk($operation);
 
         $this->assertSame(ScheduleBulkOperation::STATUS_COMPLETED, $operation->status);
-        $this->assertSame(2, Shift::query()->whereBetween('shift_date', ['2026-08-11', '2026-08-17'])->count());
+        // Two shifts in Humanity, not three: the one that went out the first
+        // time was not pushed again.
+        $this->assertCount(2, $this->humanity->shifts);
+        $this->assertSame(0, Shift::query()->where('sync_status', '!=', Shift::SYNC_SYNCED)->count());
+    }
+
+    public function test_a_week_with_nothing_unpublished_queues_nothing(): void
+    {
+        $this->seedWeek('2026-08-04');
+
+        $this->runBulk(app(BulkOperationService::class)
+            ->publishWeek($this->store, CarbonImmutable::parse('2026-08-04'), null));
+
+        $this->assertNull(app(BulkOperationService::class)
+            ->publishWeek($this->store, CarbonImmutable::parse('2026-08-04'), null));
     }
 
     public function test_clear_week_deletes_everything_in_the_week(): void

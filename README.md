@@ -27,8 +27,11 @@ employees:  HiringPizza ──► TCP Manager+ ──(TCP connector, ~5 min)─�
   external system is how duplicate people get created. Humanity employee ids
   are then discovered read-only by `humanity:sync-employees`, matching
   Humanity's `eid`/username prefix against `employees.tcp_employee_id`.
-- **Humanity** is the source of truth for shifts. Every shift write goes there
-  first; a local row exists only because that write succeeded.
+- **Humanity** is the source of truth for **published** shifts. Managers build
+  the week here: every create, edit and delete is a local `draft`, and nothing
+  reaches Humanity until the week is published (`POST published-schedules`),
+  which snapshots it and pushes each draft as a `publish_week` bulk operation.
+  Once pushed, the reconciler follows Humanity again; it leaves drafts alone.
 - **TCP Manager+** is the source of truth for worked hours (clocking). Neither
   vendor has a sandbox — see "Safety model" below.
 
@@ -36,7 +39,7 @@ employees:  HiringPizza ──► TCP Manager+ ──(TCP connector, ~5 min)─�
 
 | Thing | Why it is the way it is |
 |---|---|
-| Humanity is called **before** the DB transaction opens (shifts) | Never hold a transaction across a network round trip. If persistence fails afterwards, the reconciler creates the mirror row — which is why it must be able to create, not only update. |
+| Humanity is only called **by a publish** (shifts), and never inside a DB transaction | Building a week costs no Humanity calls and employees never see a half-built one. The push (`PendingShiftSyncService::publishOne`) makes Humanity match each row, staffing included, and records the Humanity id as soon as a create succeeds, so a retry updates instead of duplicating. |
 | **Actual** shifts write through to **TCP**, the same way planned shifts write through to Humanity | Worked time is payroll data and TCP owns it, so a manager amending yesterday's hours on the dashboard has to reach TCP or it is not real. A local-only edit was silently reverted an hour later by `tcp:sync-worksegments`, which read TCP's unchanged value back over the top of it. Same ordering as shifts: guard → write TCP → mirror what TCP returned (it applies rounding we do not model). A failure rejects the request; no orphan row claims hours payroll cannot see. |
 | An actual shift is a **roll-up over segments**, not one row per punch | Punching out and back in CLOSES a segment in TCP and OPENS another, so one shift routinely arrives as several. `actual_shifts` used to be 1:1 with a segment while `shift_assignment_id` was unique and overlap-matching mapped every segment of a split shift onto the same assignment — so the second segment could not be written at all. The raw punches now live in `tcp_work_segments`; `ActualShiftRollup` groups them by a gap threshold (`tcp.rollup.gap_minutes`, 60) into the shift a manager reviews. Anything wider is a genuine split shift, not a break. |
 | An actual shift has **derived** and **asserted** fields, and they never mix | DERIVED: `time_variance` (matches/differs/unplanned) and `needs_attention`, recomputed freely by anything including the sync. ASSERTED: `review_state` (unreviewed/worked/absent) and `grouping_pinned`, set only by a person and never touched by a background job. The old single `status` column conflated a comparison, a structural fact and a human verdict, which is why an edit could silently turn a no-show into "worked as planned". `needs_attention` is what lets `review_state` stay pure — a clean shift raises nothing, so nobody clicks through it. The pre-split `status` string is no longer emitted; read the axes. |
@@ -51,7 +54,7 @@ employees:  HiringPizza ──► TCP Manager+ ──(TCP connector, ~5 min)─�
 | The week starts **Tuesday** | `store_schedule_settings.week_start_dow`, not a constant. Shifts store an absolute date; `day_index` is computed per request and never persisted (the sole exception is `schedule_template_shifts`, which is week-relative by nature). |
 | The scheduling timezone comes from **Humanity**, not from `stores` | `StoreTimezoneResolver` reads it off the mapped Humanity location. Humanity has no per-request timezone and interprets every date and `HH:MM` we send in its location's local time, so a second local copy could only ever drift from the value that actually decides what a shift means. Falls back to `OPERATIONS_DEFAULT_TIMEZONE` for an unmapped store. |
 | `users` and `stores` hold **identity only** | No `is_active`, no roles, no verification state. pizzasys owns all of that and is consulted on every request, so a mirrored copy would go stale and disagree. The local rows exist so `created_by_user_id` can name a human and so shifts can be store-scoped. |
-| Bulk work is always async, **one day per run** | A copy-week is ~70 Humanity calls against an undocumented, account-wide rate limit. Each run processes a single day then re-queues itself, so with 38 stores publishing at once every store gains Monday before any store gains Tuesday. A throttle then costs everyone their last days instead of costing late stores their whole week. |
+| Bulk work is always async, **one day per run** | Copy week, templates and clear week only write drafts now, but a publish is still ~70 Humanity calls against an undocumented, account-wide rate limit. Each run processes a single day then re-queues itself, so with 38 stores publishing at once every store gains Monday before any store gains Tuesday. A throttle then costs everyone their last days instead of costing late stores their whole week. |
 | Bulk work never rolls back | Deleting shifts we already created to "undo" is worse than a partial week, especially once employees have seen it. Failures surface per item with Retry Failed. |
 
 ## The Humanity API, in one screen
@@ -82,8 +85,8 @@ is a different company entirely.
   has sat unanswered on Humanity's own developer forum for years — and it
   appears to be account-wide, so every store shares one budget. Treated as
   something to survive rather than predict: `HumanityRateLimiter` paces and
-  pauses every call through one shared gate, a throttle saves the shift locally
-  and `humanity:sync-pending-shifts` carries it over later, and each 91 is
+  pauses every call through one shared gate, a throttle during a publish hands
+  the shift to `humanity:sync-pending-shifts` (`pending`), and each 91 is
   logged with the trailing call counts plus the response headers and body,
   because that is the only way this service will ever learn where the real
   ceiling sits.
