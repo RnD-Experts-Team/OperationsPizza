@@ -58,6 +58,8 @@ class TcpWorkSegment extends Model
             'missed_out_punch' => 'boolean',
             'tcp_updated_on' => 'datetime',
             'last_seen_at' => 'datetime',
+            // Ours, not TCP's: deliberately not fillable, so a sync never writes it.
+            'clock_out_notified_at' => 'datetime',
         ];
     }
 

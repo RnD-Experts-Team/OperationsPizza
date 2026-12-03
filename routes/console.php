@@ -104,6 +104,15 @@ Schedule::command('tcp:sync-worksegments')
     ->withoutOverlapping()
     ->skip(fn () => config('tcp.driver') !== 'http');
 
+// Tells a store's Store Managers about an employee still on the clock after
+// their shift: 30 minutes past the planned end, or 10 hours after punching in
+// when there is no plan. Once per punch. Reads what the sync above stored, so
+// it costs no TCP calls; five minutes is finer than that data's ten.
+Schedule::command('clock:notify-not-clocked-out')
+    ->everyFiveMinutes()
+    ->withoutOverlapping()
+    ->skip(fn () => config('tcp.driver') !== 'http');
+
 /*
  | The nightly truth pass, and the backstop for two things the delta above
  | structurally cannot do.
