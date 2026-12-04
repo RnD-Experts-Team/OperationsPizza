@@ -60,27 +60,60 @@ class ScheduleController extends Controller
      *
      * Without start_date/end_date the window is the four complete business
      * weeks before the week that contains today (in the store's timezone).
+     *
+     * `weeks` (comma-separated week-start dates) replaces the window: each entry
+     * is that date plus the 6 days after it. Weeks need not touch, e.g. the
+     * last 12 weeks plus the same week last year; only those dates are averaged.
      */
     public function insights(Request $request, string $storeId): JsonResponse
     {
         $validated = $request->validate([
             'start_date' => ['nullable', 'date_format:Y-m-d', 'required_with:end_date'],
             'end_date' => ['nullable', 'date_format:Y-m-d', 'required_with:start_date', 'after_or_equal:start_date'],
+            'weeks' => [
+                'nullable', 'bail', 'string', 'regex:/^\d{4}-\d{2}-\d{2}(,\d{4}-\d{2}-\d{2})*$/',
+                // The regex lets 2026-13-45 through.
+                static function (string $attribute, mixed $value, \Closure $fail): void {
+                    foreach (explode(',', (string) $value) as $day) {
+                        $parsed = CarbonImmutable::createFromFormat('!Y-m-d', $day);
+                        if ($parsed === false || $parsed->format('Y-m-d') !== $day) {
+                            $fail("The {$attribute} field must only contain valid dates.");
+
+                            return;
+                        }
+                    }
+                },
+            ],
         ]);
 
         $store = $this->resolveStore($storeId);
 
-        if (isset($validated['start_date'])) {
-            $start = CarbonImmutable::parse($validated['start_date'])->startOfDay();
-            $end = CarbonImmutable::parse($validated['end_date'])->startOfDay();
+        $dates = [];
+        if (isset($validated['weeks'])) {
+            foreach (array_unique(explode(',', $validated['weeks'])) as $weekStart) {
+                $first = CarbonImmutable::parse($weekStart)->startOfDay();
+                for ($i = 0; $i < 7; $i++) {
+                    $dates[$first->addDays($i)->toDateString()] = true;
+                }
+            }
+            $dates = array_keys($dates);
         } else {
-            $today = CarbonImmutable::now($this->timezones->for($store))->startOfDay();
-            $thisWeek = $this->weeks->weekStartFor($today, $this->weeks->weekStartDow($store->settings()));
-            $start = $thisWeek->subDays(28);
-            $end = $thisWeek->subDay();
+            if (isset($validated['start_date'])) {
+                $start = CarbonImmutable::parse($validated['start_date'])->startOfDay();
+                $end = CarbonImmutable::parse($validated['end_date'])->startOfDay();
+            } else {
+                $today = CarbonImmutable::now($this->timezones->for($store))->startOfDay();
+                $thisWeek = $this->weeks->weekStartFor($today, $this->weeks->weekStartDow($store->settings()));
+                $start = $thisWeek->subDays(28);
+                $end = $thisWeek->subDay();
+            }
+
+            for ($d = $start; $d->lte($end); $d = $d->addDay()) {
+                $dates[] = $d->toDateString();
+            }
         }
 
-        return response()->json(['data' => $this->staffingHistory->build($store, $start, $end)]);
+        return response()->json(['data' => $this->staffingHistory->build($store, $dates)]);
     }
 
     /** Roster only, for pickers that don't need a whole week. */

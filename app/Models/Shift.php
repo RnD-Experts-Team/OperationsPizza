@@ -9,16 +9,22 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\SoftDeletes;
 
 /**
- * Mirror of a Humanity shift. Humanity is the source of truth; a row exists
- * here only because a write to Humanity succeeded, or because the reconciler
- * found one upstream that we didn't have.
+ * A planned shift, and its mirror of Humanity.
  *
- * The one exception is `sync_status`. Humanity's rate limit is unpublished and
- * account-wide, so a busy publish day can throttle us mid-schedule. A throttle
- * is not the manager's mistake and cannot be fixed by redoing the action, so
- * the shift is written here with sync_status=pending and carried to Humanity
- * afterwards by humanity:sync-pending-shifts. Every OTHER failure still
- * rejects the write outright and leaves nothing behind.
+ * Managers build the week HERE. Every create, edit and delete is saved locally
+ * as `draft` and nothing reaches Humanity until the week is published
+ * (PublishedScheduleService), which pushes the week's drafts one by one. So
+ * employees never see a half-built week, and building one costs no Humanity
+ * calls.
+ *
+ * Once a shift has been pushed it is `synced`, and Humanity is the source of
+ * truth for it again: the reconciler imports shifts made in Humanity's own UI
+ * and follows edits made there — except on rows still owed to Humanity
+ * (draft, pending, parked), where the local row is the newer intent.
+ *
+ * `pending` is a published shift a Humanity throttle stopped us writing; it is
+ * carried later by humanity:sync-pending-shifts. `parked` is one that failed
+ * for a reason waiting will not fix.
  */
 class Shift extends Model
 {
@@ -28,6 +34,8 @@ class Shift extends Model
     public const ORIGIN_HUMANITY = 'humanity';
     public const ORIGIN_RECONCILER = 'reconciler';
 
+    /** Saved here only — not published yet, so Humanity does not have this version. */
+    public const SYNC_DRAFT = 'draft';
     /** Humanity has this shift as we last wrote it. */
     public const SYNC_SYNCED = 'synced';
     /** Written locally, still owed to Humanity. */
@@ -83,10 +91,10 @@ class Shift extends Model
         ];
     }
 
-    /** Owed to Humanity — either waiting for a retry, or parked for a human. */
+    /** Owed to Humanity — not published yet, waiting for a retry, or parked for a human. */
     public function isAwaitingHumanitySync(): bool
     {
-        return in_array($this->sync_status, [self::SYNC_PENDING, self::SYNC_PARKED], true);
+        return in_array($this->sync_status, [self::SYNC_DRAFT, self::SYNC_PENDING, self::SYNC_PARKED], true);
     }
 
     public function store(): BelongsTo

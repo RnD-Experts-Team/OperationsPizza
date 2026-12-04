@@ -8,6 +8,7 @@ use App\Models\Shift;
 use App\Models\Store;
 use App\Services\Humanity\Exceptions\HumanityException;
 use App\Services\Humanity\Exceptions\HumanityRateLimitException;
+use App\Services\Humanity\PendingShiftSyncService;
 use App\Services\Scheduling\Exceptions\SchedulingException;
 use App\Services\Scheduling\ShiftWriteService;
 use Illuminate\Bus\Queueable;
@@ -22,6 +23,10 @@ use Illuminate\Support\Facades\Log;
 /**
  * Runs a bulk operation ONE DAY AT A TIME on the rate-limited `humanity` queue,
  * yielding between days.
+ *
+ * Creates and deletes (copy week, templates, clear week) only write local
+ * drafts now; the Humanity calls all happen in a publish, whose `sync` items
+ * push one shift each. The day slicing below matters for those.
  *
  * Deliberately serial rather than a fan-out of per-item jobs: Humanity's rate
  * limit is unpublished, account-wide and trips on bursts, so a controlled walk
@@ -75,8 +80,10 @@ class ProcessBulkOperationJob implements ShouldQueue
         return [(new WithoutOverlapping($this->operationId))->releaseAfter(15)->expireAfter(300)];
     }
 
-    public function handle(ShiftWriteService $writer): void
+    public function handle(ShiftWriteService $writer, ?PendingShiftSyncService $sync = null): void
     {
+        $sync ??= app(PendingShiftSyncService::class);
+
         $operation = ScheduleBulkOperation::query()->with('items')->find($this->operationId);
 
         if ($operation === null || in_array($operation->status, [
@@ -115,17 +122,16 @@ class ProcessBulkOperationJob implements ShouldQueue
 
         foreach ($slice as $item) {
             try {
-                $this->processItem($writer, $store, $item);
+                $this->processItem($writer, $sync, $store, $item);
 
                 $item->update(['status' => 'succeeded', 'error_code' => null, 'error_message' => null]);
                 $operation->increment('succeeded_items');
                 $processed++;
             } catch (HumanityRateLimitException $e) {
-                // A safety net rather than the main path: ShiftWriteService
-                // now absorbs a throttle by saving the shift locally as
-                // pending-sync, so the item succeeds and the sweep carries it
-                // to Humanity later. This still catches a throttle raised
-                // anywhere else in the write.
+                // A safety net rather than the main path: the publish push
+                // (`sync` items, the only part that calls Humanity) hands a
+                // throttled shift to the retry sweep itself. This still
+                // catches a throttle raised anywhere else.
                 $item->update(['status' => 'pending', 'attempts' => $item->attempts + 1]);
 
                 Log::warning('Bulk operation paused by Humanity throttle', [
@@ -228,9 +234,23 @@ class ProcessBulkOperationJob implements ShouldQueue
         ]);
     }
 
-    private function processItem(ShiftWriteService $writer, Store $store, ScheduleBulkOperationItem $item): void
+    private function processItem(ShiftWriteService $writer, PendingShiftSyncService $sync, Store $store, ScheduleBulkOperationItem $item): void
     {
         $item->update(['status' => 'processing']);
+
+        if ($item->action === 'sync') {
+            $shift = Shift::withTrashed()->forStore((int) $store->id)->find($item->shift_id);
+
+            // Gone, or already pushed (an earlier pass, or a newer publish of
+            // the same week): nothing left to do, which is not a failure.
+            if ($shift === null || !in_array($shift->sync_status, [Shift::SYNC_DRAFT, Shift::SYNC_PARKED], true)) {
+                return;
+            }
+
+            $sync->publishOne($shift);
+
+            return;
+        }
 
         if ($item->action === 'delete') {
             $shift = Shift::query()->forStore((int) $store->id)->find($item->shift_id);

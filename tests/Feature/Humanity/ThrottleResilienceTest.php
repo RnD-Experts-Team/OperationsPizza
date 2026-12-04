@@ -139,6 +139,20 @@ class ThrottleResilienceTest extends TestCase
         ]);
     }
 
+    /**
+     * A published shift that Humanity throttled: the publish handed it to the
+     * retry sweep, so it is `pending` with a retry clock.
+     */
+    private function makeOwedShift(Store $store, string $date, string $start = '09:00', string $end = '17:00'): Shift
+    {
+        $shift = $this->makeShift($store, $date, $start, $end);
+
+        $this->humanity->throttleNext('createShift');
+        app(PendingShiftSyncService::class)->publishOne($shift->fresh());
+
+        return $shift->fresh();
+    }
+
     /** Drain an operation the way a queue worker would: one day per run. */
     private function drain(ScheduleBulkOperation $operation, int $maxSlices = 10): ScheduleBulkOperation
     {
@@ -209,65 +223,61 @@ class ThrottleResilienceTest extends TestCase
         $this->assertSame(ScheduleBulkOperation::STATUS_COMPLETED, $operation->status);
     }
 
-    public function test_a_throttled_replace_never_leaves_the_week_empty(): void
+    public function test_a_replace_rewrites_the_draft_and_leaves_the_published_week_alone(): void
     {
         $existing = $this->makeShift($this->store, '2026-08-11');
+        app(PendingShiftSyncService::class)->publishOne($existing->fresh());
+        $this->assertCount(1, $this->humanity->shifts);
 
         $operation = app(BulkOperationService::class)->createShifts($this->store, '2026-08-11', [
             ['employee_id' => 501, 'day_index' => 0, 'start_time' => '10:00', 'end_time' => '18:00'],
         ], 'replace', null);
 
-        // Throttle the create that follows the delete — the exact gap that
-        // used to wipe a week and leave nothing in its place.
-        $this->humanity->throttleNext('createShift');
-
         $this->drain($operation);
 
-        // The replacement exists locally and is owed to Humanity, rather than
-        // the day being simply gone.
-        $replacement = Shift::query()->where('id', '!=', $existing->id)->first();
-
-        $this->assertNotNull($replacement, 'The replacement shift must survive locally.');
-        $this->assertSame(Shift::SYNC_PENDING, $replacement->sync_status);
-        $this->assertNull($replacement->humanity_shift_id);
+        // The rewrite is local: employees keep the published day until the
+        // next publish, so a half-finished replace can never empty the week.
+        $replacement = Shift::query()->where('id', '!=', $existing->id)->sole();
+        $this->assertSame(Shift::SYNC_DRAFT, $replacement->sync_status);
+        $this->assertSame(Shift::SYNC_DRAFT, Shift::withTrashed()->find($existing->id)->sync_status);
+        $this->assertCount(1, $this->humanity->shifts);
+        $this->assertSame('09:00', collect($this->humanity->shifts)->first()->startTime);
     }
 
-    // -------------------------------------------------- local-first on throttle
+    // ------------------------------------------------------ throttle on publish
 
-    public function test_a_throttle_saves_the_shift_locally_and_marks_it_owed(): void
+    public function test_a_throttled_publish_hands_the_shift_to_the_sweep(): void
     {
-        $this->humanity->throttleNext('createShift');
+        $shift = $this->makeOwedShift($this->store, '2026-08-11');
 
-        $shift = $this->makeShift($this->store, '2026-08-11');
-
-        // The manager is not blocked: a throttle is not their mistake and
-        // redoing the action would not help.
+        // The publish is not blocked: a throttle is not the manager's mistake
+        // and publishing again would not help.
         $this->assertSame(Shift::SYNC_PENDING, $shift->sync_status);
         $this->assertNull($shift->humanity_shift_id);
         $this->assertNotNull($shift->sync_next_attempt_at);
         $this->assertSame(1, $shift->assignments()->count());
     }
 
-    public function test_a_non_throttle_failure_rejects_and_writes_nothing(): void
+    public function test_a_non_throttle_failure_on_publish_parks_the_shift(): void
     {
+        $shift = $this->makeShift($this->store, '2026-08-11');
+
         $this->humanity->failNext('createShift', new HumanityException('Position no longer exists'));
 
         try {
-            $this->makeShift($this->store, '2026-08-11');
+            app(PendingShiftSyncService::class)->publishOne($shift->fresh());
             $this->fail('A non-throttle Humanity failure must not be swallowed.');
         } catch (HumanityException $e) {
             // Expected: the manager has to see it and fix it.
         }
 
-        // No orphan. Saving this locally would diverge on something a retry
-        // can never resolve.
-        $this->assertSame(0, Shift::query()->count());
+        // Kept, and flagged for a human: retrying on a clock cannot fix it.
+        $this->assertSame(Shift::SYNC_PARKED, $shift->fresh()->sync_status);
     }
 
     public function test_the_reconciler_never_deletes_a_shift_awaiting_sync(): void
     {
-        $this->humanity->throttleNext('createShift');
-        $shift = $this->makeShift($this->store, '2026-08-11');
+        $shift = $this->makeOwedShift($this->store, '2026-08-11');
 
         // Older than the 120s grace window the reconciler otherwise relies on.
         $shift->forceFill(['created_at' => CarbonImmutable::now()->subHour()])->save();
@@ -293,8 +303,7 @@ class ThrottleResilienceTest extends TestCase
 
         // Store 1 owes Monday and Wednesday; store 2 owes Monday.
         foreach ([[$this->store, '2026-08-13'], [$this->store, '2026-08-11'], [$storeTwo, '2026-08-11']] as [$store, $date]) {
-            $this->humanity->throttleNext('createShift');
-            $this->makeShift($store, $date);
+            $this->makeOwedShift($store, $date);
         }
 
         $this->assertSame(3, Shift::query()->where('sync_status', Shift::SYNC_PENDING)->count());
@@ -316,8 +325,7 @@ class ThrottleResilienceTest extends TestCase
 
     public function test_the_sweep_skips_a_pass_entirely_while_the_account_is_in_cooldown(): void
     {
-        $this->humanity->throttleNext('createShift');
-        $shift = $this->makeShift($this->store, '2026-08-11');
+        $shift = $this->makeOwedShift($this->store, '2026-08-11');
 
         app(\App\Services\Humanity\HumanityRateLimiter::class)->recordThrottle();
 
@@ -331,8 +339,7 @@ class ThrottleResilienceTest extends TestCase
 
     public function test_an_owed_shift_is_not_retried_before_its_scheduled_time(): void
     {
-        $this->humanity->throttleNext('createShift');
-        $shift = $this->makeShift($this->store, '2026-08-11');
+        $shift = $this->makeOwedShift($this->store, '2026-08-11');
 
         // The sweep runs every few minutes, but each shift carries its own
         // next-attempt time — otherwise a backlog would re-hammer Humanity on
@@ -344,8 +351,7 @@ class ThrottleResilienceTest extends TestCase
 
     public function test_the_sweep_pushes_an_owed_shift_once_its_retry_falls_due(): void
     {
-        $this->humanity->throttleNext('createShift');
-        $shift = $this->makeShift($this->store, '2026-08-11');
+        $shift = $this->makeOwedShift($this->store, '2026-08-11');
 
         $this->travel(7)->hours();
 
@@ -380,8 +386,7 @@ class ThrottleResilienceTest extends TestCase
 
     public function test_a_shift_parks_for_a_human_after_four_throttled_attempts(): void
     {
-        $this->humanity->throttleNext('createShift');
-        $shift = $this->makeShift($this->store, '2026-08-11');
+        $shift = $this->makeOwedShift($this->store, '2026-08-11');
 
         $sync = app(PendingShiftSyncService::class);
 
@@ -402,8 +407,7 @@ class ThrottleResilienceTest extends TestCase
 
     public function test_a_non_throttle_error_parks_immediately_rather_than_burning_a_day(): void
     {
-        $this->humanity->throttleNext('createShift');
-        $shift = $this->makeShift($this->store, '2026-08-11');
+        $shift = $this->makeOwedShift($this->store, '2026-08-11');
 
         $this->humanity->failNext('createShift', new HumanityException('Position no longer exists'));
         app(PendingShiftSyncService::class)->syncOne($shift->fresh());
@@ -415,22 +419,25 @@ class ThrottleResilienceTest extends TestCase
 
     public function test_the_week_payload_exposes_sync_status_so_the_ui_can_flag_it(): void
     {
-        $this->humanity->throttleNext('createShift');
-        $this->makeShift($this->store, '2026-08-11');
+        $this->makeShift($this->store, '2026-08-12');
+        $this->makeOwedShift($this->store, '2026-08-11');
 
         $this->fakeAuthServer();
 
         $response = $this->getJson(
             '/api/v1/stores/03759-00001/schedule/week?week_start=2026-08-11',
             ['Authorization' => 'Bearer 1|test-token', 'Accept' => 'application/json'],
-        );
+        )->assertOk();
 
-        $shift = $response->assertOk()->json('data.shifts.0');
+        $statuses = collect($response->json('data.shifts'))->pluck('sync_status', 'shift_date')->all();
 
-        // The shift is real and saved, but staff cannot see it in Humanity yet
-        // — the UI has to be able to tell those apart.
-        $this->assertSame(Shift::SYNC_PENDING, $shift['sync_status']);
-        $this->assertNull($shift['humanity_shift_id']);
+        // Saved but not published, and published but held up: staff cannot
+        // see either in Humanity yet, and the UI has to tell them apart.
+        $this->assertSame(Shift::SYNC_PENDING, $statuses['2026-08-11']);
+        $this->assertSame(Shift::SYNC_DRAFT, $statuses['2026-08-12']);
+
+        // Only the draft is still waiting on a publish.
+        $this->assertSame(['changes' => 1, 'removed' => 0, 'failed' => 0], $response->json('data.unpublished'));
     }
 
     // ----------------------------------------------------------------- recovery

@@ -12,6 +12,7 @@ use App\Http\Controllers\Api\V1\ScheduleBulkController;
 use App\Http\Controllers\Api\V1\ScheduleController;
 use App\Http\Controllers\Api\V1\ScheduleTemplateController;
 use App\Http\Controllers\Api\V1\ShiftController;
+use App\Http\Controllers\Api\V1\ShiftPresetController;
 use App\Http\Controllers\Api\V1\SkillController;
 use App\Http\Controllers\Api\V1\TimeOffController;
 use App\Reports\ReportDatasets;
@@ -109,6 +110,11 @@ Route::prefix('v1')->middleware(['throttle:api', 'auth.token.store'])->group(fun
         Route::get('schedule-templates/{templateId}', [ScheduleTemplateController::class, 'show'])->whereNumber('templateId')->name('api.v1.templates.show');
         Route::post('schedule-templates/{templateId}', [ScheduleTemplateController::class, 'update'])->whereNumber('templateId')->name('api.v1.templates.update');
         Route::delete('schedule-templates/{templateId}', [ScheduleTemplateController::class, 'destroy'])->whereNumber('templateId')->name('api.v1.templates.destroy');
+
+        // ---- shift presets (a store's own saved shift times) -----------------
+        Route::get('shift-presets', [ShiftPresetController::class, 'index'])->name('api.v1.shift-presets.index');
+        Route::post('shift-presets', [ShiftPresetController::class, 'store'])->name('api.v1.shift-presets.store');
+        Route::delete('shift-presets/{presetId}', [ShiftPresetController::class, 'destroy'])->whereNumber('presetId')->name('api.v1.shift-presets.destroy');
 
         // ---- published weeks (multipart screenshot upload) --------------------
         Route::get('published-schedules', [PublishedScheduleController::class, 'index'])->name('api.v1.published.index');

@@ -5,7 +5,9 @@ namespace App\Services\Scheduling;
 use App\Jobs\ProcessBulkOperationJob;
 use App\Models\ScheduleBulkOperation;
 use App\Models\ScheduleTemplate;
+use App\Models\Shift;
 use App\Models\Store;
+use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -113,6 +115,64 @@ class BulkOperationService
         $target = $this->weeks->normalizeWeekStart($week, $this->weeks->weekStartDow($settings));
 
         return $this->queue($store, 'clear_week', $target->toDateString(), [], 'replace', $userId);
+    }
+
+    /**
+     * Queue the push of a published week: one `sync` item per shift Humanity
+     * does not have yet, deletions included. Parked shifts are retried too —
+     * publishing again is the natural "try that again" for a manager.
+     *
+     * Returns null when the week has nothing to push.
+     */
+    public function publishWeek(Store $store, CarbonImmutable $weekStart, ?int $userId): ?ScheduleBulkOperation
+    {
+        $shifts = Shift::withTrashed()
+            ->forStore((int) $store->id)
+            ->inDateRange($weekStart->toDateString(), $weekStart->addDays(6)->toDateString())
+            ->whereIn('sync_status', [Shift::SYNC_DRAFT, Shift::SYNC_PARKED])
+            ->with(['assignments' => fn ($query) => $query->withTrashed()])
+            ->orderBy('shift_date')
+            ->orderBy('start_time')
+            ->get();
+
+        if ($shifts->isEmpty()) {
+            return null;
+        }
+
+        return DB::transaction(function () use ($store, $weekStart, $shifts, $userId) {
+            $operation = ScheduleBulkOperation::query()->create([
+                'store_id' => $store->id,
+                'type' => 'publish_week',
+                'status' => ScheduleBulkOperation::STATUS_QUEUED,
+                'week_start_date' => $weekStart->toDateString(),
+                'total_items' => $shifts->count(),
+                'params' => [],
+                'requested_by_user_id' => $userId,
+            ]);
+
+            foreach ($shifts->values() as $sequence => $shift) {
+                // Person and slot ride along so a failed item names what it was,
+                // like every other bulk failure, even once the shift is deleted.
+                $operation->items()->create([
+                    'sequence' => $sequence,
+                    'action' => 'sync',
+                    'shift_id' => (int) $shift->id,
+                    'employee_id' => $shift->assignments->first()?->employee_id,
+                    'shift_date' => $shift->shift_date->toDateString(),
+                    'payload' => [
+                        'shift_id' => (int) $shift->id,
+                        'shift_date' => $shift->shift_date->toDateString(),
+                        'start_time' => substr((string) $shift->start_time, 0, 5),
+                        'end_time' => substr((string) $shift->end_time, 0, 5),
+                        'removed' => $shift->trashed(),
+                    ],
+                ]);
+            }
+
+            ProcessBulkOperationJob::dispatch($operation->id);
+
+            return $operation;
+        });
     }
 
     /**

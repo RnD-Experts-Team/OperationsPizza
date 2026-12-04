@@ -161,15 +161,45 @@ class StaffingHistoryTest extends TestCase
         $this->fail("no hour {$hour}");
     }
 
-    private function history(array $segments, array $planned = []): array
+    /** @return list<string> every date from $from to $to, inclusive */
+    private function dateRange(string $from, string $to): array
+    {
+        $dates = [];
+        for ($d = CarbonImmutable::parse($from); $d->lte(CarbonImmutable::parse($to)); $d = $d->addDay()) {
+            $dates[] = $d->toDateString();
+        }
+
+        return $dates;
+    }
+
+    private function history(array $segments, array $planned = [], ?array $dates = null): array
     {
         return $this->service()->assemble(
             $this->storeInfo(),
-            CarbonImmutable::parse('2026-09-01'),
-            CarbonImmutable::parse('2026-09-28'),
+            $dates ?? $this->dateRange('2026-09-01', '2026-09-28'),
             $segments,
             $planned
         );
+    }
+
+    public function test_only_the_given_dates_count_and_the_gap_between_two_weeks_is_ignored(): void
+    {
+        // Two Tuesdays far apart (a week last year) plus a busy Tuesday in the gap.
+        $segments = [];
+        foreach (['2025-09-02', '2026-09-01', '2026-09-08'] as $date) {
+            $segments[] = $this->segment("{$date} 17:00", "{$date} 19:00", 1);
+        }
+        $segments[] = $this->segment('2026-09-08 17:00', '2026-09-08 19:00', 2);
+
+        $dates = array_merge($this->dateRange('2025-09-02', '2025-09-08'), $this->dateRange('2026-09-01', '2026-09-07'));
+        $r = $this->history($segments, [], $dates);
+        $tue = $this->tuesday($r);
+
+        $this->assertSame(['2025-09-02', '2026-09-01'], $tue['dates']);
+        $this->assertSame(2, $tue['days_sampled']);
+        $this->assertSame(1.0, $this->hour($tue, 17)['headcount']['avg']);
+        $this->assertSame('2025-09-02', $r['filtering']['start_date']);
+        $this->assertSame('2026-09-07', $r['filtering']['end_date']);
     }
 
     public function test_weekdays_start_on_the_stores_week_start(): void

@@ -25,6 +25,10 @@ use Illuminate\Support\Facades\Cache;
  * the plan. The plan is returned alongside as `scheduled_headcount` so a manager
  * can see "we usually schedule 5 at 6 pm, and 4.2 actually work".
  *
+ * The history is a set of business dates, not a start/end pair: managers pick
+ * which weeks to average, so the dates can be far apart (e.g. the last 12 weeks
+ * plus the same week last year) and nothing in between is read or counted.
+ *
  * Rules:
  *  - a business date with no worked time at all is skipped and does not count
  *    towards that weekday's average;
@@ -53,35 +57,56 @@ class StaffingHistoryService
     ) {
     }
 
-    public function build(Store $store, CarbonImmutable $start, CarbonImmutable $end): array
+    /**
+     * @param list<string> $dates Y-m-d business dates to average over; any order, may repeat, may be far apart.
+     */
+    public function build(Store $store, array $dates): array
     {
-        $key = sprintf('staffing-history:%d:%s:%s', $store->id, $start->toDateString(), $end->toDateString());
+        $dates = $this->normalize($dates);
+        $key = sprintf('staffing-history:%d:%s', $store->id, md5(implode(',', $dates)));
 
         return Cache::remember(
             $key,
             self::CACHE_SECONDS,
-            fn () => $this->compute($store, $start, $end)
+            fn () => $this->compute($store, $dates)
         );
     }
 
-    private function compute(Store $store, CarbonImmutable $start, CarbonImmutable $end): array
+    /**
+     * @param list<string> $dates sorted, unique
+     */
+    private function compute(Store $store, array $dates): array
     {
         $settings = $store->settings();
         $timezone = $this->timezones->for($store);
         $cutoff = $this->businessDayCutoff((string) $settings->open_time, (string) $settings->close_time);
         $maxSeconds = (int) config('tcp.rollup.max_shift_hours', 16) * 3600;
 
-        // Every instant that can belong to a business date in the window.
-        $windowStart = CarbonImmutable::parse($start->toDateString() . sprintf(' %02d:00:00', $cutoff), $timezone)->utc();
-        $windowEnd = CarbonImmutable::parse($end->addDay()->toDateString() . sprintf(' %02d:00:00', $cutoff), $timezone)->utc();
+        // Every instant that can belong to an included business date. One window
+        // per run of consecutive dates, so a week last year does not pull in the
+        // whole year between it and the recent weeks.
+        $windows = [];
+        foreach ($this->runs($dates) as [$runStart, $runEnd]) {
+            $windows[] = [
+                CarbonImmutable::parse($runStart . sprintf(' %02d:00:00', $cutoff), $timezone)->utc(),
+                CarbonImmutable::parse(CarbonImmutable::parse($runEnd)->addDay()->toDateString() . sprintf(' %02d:00:00', $cutoff), $timezone)->utc(),
+            ];
+        }
+
+        $overlapsAWindow = static function ($query) use ($windows): void {
+            foreach ($windows as [$from, $to]) {
+                $query->orWhere(static function ($q) use ($from, $to): void {
+                    $q->where('starts_at_utc', '<', $to)->where('ends_at_utc', '>', $from);
+                });
+            }
+        };
 
         $jobLabels = TcpJobCode::query()->pluck('description', 'tcp_job_code_id')->all();
 
         $segmentRows = TcpWorkSegment::query()
             ->where('store_id', $store->id)
             ->whereNotNull('ends_at_utc')
-            ->where('starts_at_utc', '<', $windowEnd)
-            ->where('ends_at_utc', '>', $windowStart)
+            ->where($overlapsAWindow)
             ->get(['employee_id', 'tcp_job_code_id', 'starts_at_utc', 'ends_at_utc']);
 
         $this->labor->preload($segmentRows->pluck('employee_id')->unique()->all());
@@ -103,8 +128,7 @@ class StaffingHistoryService
         $planned = [];
         $shifts = Shift::query()
             ->forStore((int) $store->id)
-            ->where('starts_at_utc', '<', $windowEnd)
-            ->where('ends_at_utc', '>', $windowStart)
+            ->where($overlapsAWindow)
             ->with(['assignments' => fn ($q) => $q->where('status', 'assigned')])
             ->get(['id', 'starts_at_utc', 'ends_at_utc']);
 
@@ -124,11 +148,50 @@ class StaffingHistoryService
                 'week_start_dow' => $this->weeks->weekStartDow($settings),
                 'cutoff' => $cutoff,
             ],
-            $start,
-            $end,
+            $dates,
             $segments,
             $planned
         );
+    }
+
+    /**
+     * @param list<string> $dates
+     * @return list<string> sorted, unique
+     */
+    private function normalize(array $dates): array
+    {
+        $dates = array_values(array_unique($dates));
+        sort($dates);
+
+        return $dates;
+    }
+
+    /**
+     * Groups sorted dates into runs of consecutive days.
+     *
+     * @param list<string> $dates sorted, unique
+     * @return list<array{0: string, 1: string}> [first, last] of each run
+     */
+    private function runs(array $dates): array
+    {
+        $runs = [];
+        $first = $last = null;
+
+        foreach ($dates as $date) {
+            if ($last !== null && CarbonImmutable::parse($last)->addDay()->toDateString() === $date) {
+                $last = $date;
+                continue;
+            }
+            if ($first !== null) {
+                $runs[] = [$first, $last];
+            }
+            $first = $last = $date;
+        }
+        if ($first !== null) {
+            $runs[] = [$first, $last];
+        }
+
+        return $runs;
     }
 
     /**
@@ -165,21 +228,24 @@ class StaffingHistoryService
     /**
      * Pure: no database, no framework state.
      *
+     * Only the given dates count: a segment's time on any other date (including
+     * one in the gap between two picked weeks) is dropped.
+     *
      * @param array{store_number: string, timezone: string, open_time: string, close_time: string, week_start_dow: int, cutoff: int} $store
+     * @param list<string> $dates Y-m-d business dates to include
      * @param list<array{start: int, end: int, employee_id: int, job: string, rate: float}> $segments UTC timestamps
      * @param list<array{start: int, end: int}> $planned UTC timestamps, one per person
      */
     public function assemble(
         array $store,
-        CarbonImmutable $start,
-        CarbonImmutable $end,
+        array $dates,
         array $segments,
         array $planned
     ): array {
         $tz = $store['timezone'];
         $cutoff = $store['cutoff'];
-        $startDate = $start->toDateString();
-        $endDate = $end->toDateString();
+        $window = $this->normalize($dates);
+        $included = array_fill_keys($window, true);
 
         // date => hour => person-minutes
         $actual = [];
@@ -192,7 +258,7 @@ class StaffingHistoryService
             HourlyCoverage::addInterval($one, $segment['start'], $segment['end'], $tz, $cutoff);
 
             foreach ($one as $date => $hours) {
-                if ($date < $startDate || $date > $endDate) {
+                if (!isset($included[$date])) {
                     continue;
                 }
                 foreach ($hours as $hour => $minutes) {
@@ -212,12 +278,12 @@ class StaffingHistoryService
         // Which dates count, per weekday.
         $counted = [];
         $skipped = [];
-        for ($d = $start; $d->lte($end); $d = $d->addDay()) {
-            $date = $d->toDateString();
+        foreach ($window as $date) {
+            $dow = CarbonImmutable::parse($date)->dayOfWeek;
             if (array_sum($actual[$date] ?? []) > 0) {
-                $counted[$d->dayOfWeek][] = $date;
+                $counted[$dow][] = $date;
             } else {
-                $skipped[$d->dayOfWeek][] = $date;
+                $skipped[$dow][] = $date;
             }
         }
 
@@ -332,8 +398,9 @@ class StaffingHistoryService
         return [
             'filtering' => [
                 'store' => $store['store_number'],
-                'start_date' => $startDate,
-                'end_date' => $endDate,
+                // Earliest and latest included date; the weeks in between may not be included.
+                'start_date' => $window[0] ?? null,
+                'end_date' => $window === [] ? null : $window[count($window) - 1],
                 'week_start_dow' => $store['week_start_dow'],
             ],
             'store' => [

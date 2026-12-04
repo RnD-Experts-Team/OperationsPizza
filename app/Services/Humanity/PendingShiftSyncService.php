@@ -10,7 +10,11 @@ use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\Log;
 
 /**
- * Carries shifts that a throttle stopped us writing to Humanity.
+ * Makes Humanity match a local shift row: the publish push and the throttle retry.
+ *
+ * publishOne() is what a publish runs, one draft shift at a time, from the
+ * bulk-operation job (so the manager sees progress and can retry failures).
+ * syncOne() is the retry sweep for shifts a throttle left `pending`.
  *
  * Humanity publishes no rate limit, no window and no reset semantics — status
  * 91 says only "try again later", and the question has gone unanswered on
@@ -47,9 +51,9 @@ class PendingShiftSyncService
     /**
      * Record that this shift is owed to Humanity.
      *
-     * Called from the write path when — and only when — a throttle is what
-     * stopped the write. Any other failure rejects the whole request instead,
-     * so a shift never lands here because it was invalid.
+     * Called from the publish push when, and only when, a throttle is what
+     * stopped the write. Any other failure parks the shift instead, so a shift
+     * never lands here because it was invalid.
      */
     public function markPending(Shift $shift, \Throwable $e): void
     {
@@ -79,6 +83,55 @@ class PendingShiftSyncService
     }
 
     /**
+     * Push one draft shift to Humanity as part of a publish.
+     *
+     * A throttle hands the shift to the retry sweep: it becomes `pending` with
+     * the usual retry clock, and the publish carries on. The rest of the week
+     * then meets the limiter's local cooldown and is handed over the same way
+     * without calling Humanity, so one busy account never stalls a publish.
+     * The bulk job only pushes `draft`/`parked` shifts and the sweep only
+     * `pending` ones, so the two can never push the same shift at once (two
+     * creates would duplicate it in Humanity).
+     *
+     * Any other failure parks the shift and is rethrown, so the item shows as
+     * failed and "retry failed" (or publishing again) runs it again.
+     */
+    public function publishOne(Shift $shift): void
+    {
+        if ($shift->trashed() && $shift->humanity_shift_id === null) {
+            $this->settle($shift);
+
+            return;
+        }
+
+        $operation = $this->operationFor($shift);
+
+        $log = $this->syncLog->begin(
+            entityType: 'shift',
+            operation: $operation,
+            entityId: (int) $shift->id,
+            storeId: (int) $shift->store_id,
+            humanityId: $shift->humanity_shift_id,
+        );
+
+        try {
+            $this->push($shift, $operation);
+        } catch (HumanityRateLimitException $e) {
+            $this->syncLog->failed($log, $e);
+            $this->markPending($shift, $e);
+
+            return;
+        } catch (\Throwable $e) {
+            $this->syncLog->failed($log, $e);
+            $this->park($shift, $e->getMessage());
+
+            throw $e;
+        }
+
+        $this->syncLog->succeeded($log, $shift->humanity_shift_id);
+    }
+
+    /**
      * Push one pending shift to Humanity.
      *
      * Returns true when the shift is settled (synced, parked, or nothing left
@@ -91,20 +144,12 @@ class PendingShiftSyncService
         // Deleted before it ever reached Humanity: there is nothing upstream
         // to remove, so it is settled rather than owed.
         if ($shift->trashed() && $shift->humanity_shift_id === null) {
-            $shift->forceFill([
-                'sync_status' => Shift::SYNC_SYNCED,
-                'sync_last_error' => null,
-                'sync_next_attempt_at' => null,
-            ])->save();
+            $this->settle($shift);
 
             return true;
         }
 
-        $operation = match (true) {
-            $shift->trashed() => 'delete',
-            $shift->humanity_shift_id === null => 'create',
-            default => 'update',
-        };
+        $operation = $this->operationFor($shift);
 
         $log = $this->syncLog->begin(
             entityType: 'shift',
@@ -137,17 +182,33 @@ class PendingShiftSyncService
         return true;
     }
 
+    private function operationFor(Shift $shift): string
+    {
+        return match (true) {
+            $shift->trashed() => 'delete',
+            $shift->humanity_shift_id === null => 'create',
+            default => 'update',
+        };
+    }
+
+    /** Deleted before it ever reached Humanity: nothing upstream to remove. */
+    private function settle(Shift $shift): void
+    {
+        $shift->forceFill([
+            'sync_status' => Shift::SYNC_SYNCED,
+            'sync_attempts' => 0,
+            'sync_last_error' => null,
+            'sync_next_attempt_at' => null,
+            'sync_parked_at' => null,
+        ])->save();
+    }
+
     private function push(Shift $shift, string $operation): void
     {
         if ($operation === 'delete') {
             $this->humanity->deleteShift((string) $shift->humanity_shift_id);
 
-            $shift->forceFill([
-                'sync_status' => Shift::SYNC_SYNCED,
-                'sync_attempts' => 0,
-                'sync_next_attempt_at' => null,
-                'sync_last_error' => null,
-            ])->save();
+            $this->settle($shift);
 
             return;
         }
@@ -179,21 +240,50 @@ class PendingShiftSyncService
             slots: (int) $shift->slots,
         );
 
-        $result = $operation === 'create'
-            ? $this->humanity->createShift($payload)
-            : $this->humanity->updateShift((string) $shift->humanity_shift_id, $payload);
+        if ($operation === 'create') {
+            $result = $this->humanity->createShift($payload);
+
+            // Recorded at once: if the staffing calls below fail, a retry must
+            // update this shift, not create a second one.
+            $shift->forceFill(['humanity_shift_id' => $result->shiftId])->save();
+        } else {
+            $result = $this->humanity->updateShift((string) $shift->humanity_shift_id, $payload);
+            $this->matchStaffing((string) $shift->humanity_shift_id, $result->employeeIds, $employeeIds);
+        }
 
         $shift->forceFill([
-            'humanity_shift_id' => $result->shiftId,
             'sync_status' => Shift::SYNC_SYNCED,
             'sync_attempts' => 0,
             'sync_next_attempt_at' => null,
             'sync_last_error' => null,
+            'sync_parked_at' => null,
         ])->save();
 
         $shift->forceFill([
             'humanity_hash' => $this->fingerprint->forLocalShift($shift->fresh(), $employeeIds),
         ])->save();
+    }
+
+    /**
+     * updateShift does not touch staffing in Humanity, so a shift moved to
+     * someone else while it was a draft needs its own unassign and assign.
+     *
+     * @param  array<int, string>  $remote
+     * @param  array<int, string>  $wanted
+     */
+    private function matchStaffing(string $humanityShiftId, array $remote, array $wanted): void
+    {
+        $remove = array_values(array_diff($remote, $wanted));
+        $add = array_values(array_diff($wanted, $remote));
+
+        if ($remove !== []) {
+            $this->humanity->unassignEmployees($humanityShiftId, $remove);
+        }
+
+        if ($add !== []) {
+            // force: the manager already accepted any conflict when saving it.
+            $this->humanity->assignEmployees($humanityShiftId, $add, true);
+        }
     }
 
     private function reschedule(Shift $shift, \Throwable $e): void

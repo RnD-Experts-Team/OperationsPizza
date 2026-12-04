@@ -189,4 +189,54 @@ class ScheduleInsightsApiTest extends TestCase
         $this->getJson('/api/v1/stores/99999-00001/schedule/insights', $this->headers())
             ->assertNotFound();
     }
+
+    public function test_weeks_average_only_those_weeks_and_ignore_the_gap(): void
+    {
+        // Tuesdays: Sep 1 and Sep 22 are picked (Marco; Marco + Lena), Sep 8 is not.
+        $this->segment('a', 501, '2026-09-01 17:00:00', '2026-09-01 19:00:00');
+        $this->segment('b', 501, '2026-09-08 17:00:00', '2026-09-08 19:00:00');
+        $this->segment('c', 502, '2026-09-08 17:00:00', '2026-09-08 19:00:00');
+        $this->segment('d', 501, '2026-09-22 17:00:00', '2026-09-22 19:00:00');
+        $this->segment('e', 502, '2026-09-22 17:00:00', '2026-09-22 19:00:00');
+
+        $response = $this->getJson(
+            '/api/v1/stores/' . self::STORE . '/schedule/insights?weeks=2026-09-22,2026-09-01,2026-09-01',
+            $this->headers()
+        );
+
+        $response->assertOk();
+        $data = $response->json('data');
+        $this->assertSame('2026-09-01', $data['filtering']['start_date']);
+        $this->assertSame('2026-09-28', $data['filtering']['end_date']);
+
+        $tuesday = $data['weekdays'][0];
+        $this->assertSame(['2026-09-01', '2026-09-22'], $tuesday['dates']);
+        $this->assertSame([], $tuesday['skipped_dates']);
+        $hour17 = collect($tuesday['hours'])->firstWhere('hour', 17);
+        $this->assertEquals(1.5, $hour17['headcount']['avg']);
+    }
+
+    public function test_a_single_week_works_and_wins_over_start_and_end(): void
+    {
+        $this->segment('a', 501, '2026-09-01 17:00:00', '2026-09-01 19:00:00');
+        $this->segment('b', 501, '2026-09-15 17:00:00', '2026-09-15 19:00:00');
+
+        $response = $this->getJson(
+            '/api/v1/stores/' . self::STORE . '/schedule/insights?weeks=2026-09-01&start_date=2026-09-01&end_date=2026-09-28',
+            $this->headers()
+        );
+
+        $response->assertOk();
+        $this->assertSame('2026-09-07', $response->json('data.filtering.end_date'));
+        $this->assertSame(1, $response->json('data.weekdays.0.days_sampled'));
+        $this->assertSame(['2026-09-01'], $response->json('data.weekdays.0.dates'));
+    }
+
+    public function test_invalid_weeks_are_rejected(): void
+    {
+        foreach (['abc', '2026-09-01,', '2026-9-1', '2026-13-45', '2026-09-01;2026-09-08'] as $weeks) {
+            $this->getJson('/api/v1/stores/' . self::STORE . '/schedule/insights?weeks=' . urlencode($weeks), $this->headers())
+                ->assertStatus(422);
+        }
+    }
 }

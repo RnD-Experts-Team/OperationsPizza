@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Api;
 
+use App\Jobs\ProcessBulkOperationJob;
 use App\Models\Employee;
 use App\Models\EmployeeStore;
 use App\Models\HumanityLocation;
@@ -11,6 +12,7 @@ use App\Models\Shift;
 use App\Models\Store;
 use App\Models\User;
 use App\Services\Humanity\FakeHumanityClient;
+use App\Services\Scheduling\ShiftWriteService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
 use Tests\TestCase;
@@ -168,7 +170,43 @@ class ScheduleApiTest extends TestCase
         $this->assertSame(2, $response->json('data.day_index'));
         $this->assertSame(480, $response->json('data.duration_minutes'));
         $this->assertSame('501', $response->json('data.employee_id'));
-        $this->assertNotNull($response->json('data.humanity_shift_id'));
+        // A draft: Humanity gets it when the week is published.
+        $this->assertNull($response->json('data.humanity_shift_id'));
+        $this->assertSame('draft', $response->json('data.sync_status'));
+    }
+
+    public function test_publishing_a_week_snapshots_it_and_pushes_it_to_humanity(): void
+    {
+        $this->postJson('/api/v1/stores/03759-00001/shifts', [
+            'employee_id' => 501,
+            'shift_date' => '2026-08-06',
+            'start_time' => '09:00',
+            'end_time' => '17:00',
+        ], $this->headers())->assertCreated();
+
+        $week = $this->getJson('/api/v1/stores/03759-00001/schedule/week?week_start=2026-08-04', $this->headers());
+        $this->assertSame(['changes' => 1, 'removed' => 0, 'failed' => 0], $week->json('data.unpublished'));
+        $this->assertCount(0, app(FakeHumanityClient::class)->shifts);
+
+        $response = $this->post('/api/v1/stores/03759-00001/published-schedules', [
+            'week_start' => '2026-08-04',
+        ], $this->headers());
+
+        $response->assertCreated();
+        $this->assertSame(1, $response->json('data.shift_count'));
+        $this->assertSame('publish_week', $response->json('data.push.type'));
+        $this->assertSame(1, $response->json('data.push.total'));
+
+        // What a queue worker does next.
+        app(ProcessBulkOperationJob::class, ['operationId' => $response->json('data.push.id')])
+            ->handle(app(ShiftWriteService::class));
+
+        $this->assertCount(1, app(FakeHumanityClient::class)->shifts);
+        $this->assertSame(Shift::SYNC_SYNCED, Shift::query()->sole()->sync_status);
+
+        $week = $this->getJson('/api/v1/stores/03759-00001/schedule/week?week_start=2026-08-04', $this->headers());
+        $this->assertSame(['changes' => 0, 'removed' => 0, 'failed' => 0], $week->json('data.unpublished'));
+        $this->assertNotNull($week->json('data.published.published_at'));
     }
 
     public function test_position_label_override_is_applied_on_create(): void

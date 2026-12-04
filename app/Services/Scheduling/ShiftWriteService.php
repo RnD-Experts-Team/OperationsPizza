@@ -5,16 +5,9 @@ namespace App\Services\Scheduling;
 use App\Jobs\PublishOutboxEventJob;
 use App\Models\Employee;
 use App\Models\Shift;
-use App\Models\ShiftAssignment;
 use App\Models\Store;
-use App\Services\Humanity\Dto\HumanityShiftPayload;
-use App\Services\Humanity\Dto\HumanityShiftResult;
-use App\Services\Humanity\Exceptions\HumanityRateLimitException;
-use App\Services\Humanity\HumanityClientInterface;
 use App\Services\Humanity\HumanityEmployeeLinker;
 use App\Services\Humanity\HumanityPositionResolver;
-use App\Services\Humanity\PendingShiftSyncService;
-use App\Services\Humanity\HumanitySyncLogger;
 use App\Services\OperationsEvents\OperationsEventFactory;
 use App\Services\OperationsEvents\OperationsOutboxService;
 use App\Services\Scheduling\Dto\ResolvedShiftTime;
@@ -28,23 +21,21 @@ use Illuminate\Support\Facades\Log;
 /**
  * The ONLY place a planned shift is written.
  *
- * Humanity is the source of truth, so the ordering is fixed:
+ * Every write is LOCAL and leaves the shift `draft`. Nothing reaches Humanity
+ * here: the week is pushed when a manager publishes it (PublishedScheduleService
+ * queues one `sync` item per draft shift, and PendingShiftSyncService::publishOne
+ * makes Humanity match each row). So a manager can build and rework a week
+ * freely, and employees only ever see the version that was published.
  *
- *   validate -> resolve mapping -> call Humanity -> persist the mirror
- *
- * The Humanity call happens deliberately OUTSIDE any DB transaction. Holding a
- * transaction open across a network round trip is how connection pools die, and
- * if persistence fails after Humanity accepted the write the reconciler will
- * pick the shift up and create the mirror row — which is exactly why it must be
- * able to create rows, not only update them.
+ * The checks that used to happen on the way to Humanity still happen here, so a
+ * draft is always publishable: the employee must be linked to Humanity and the
+ * store's position must resolve.
  */
 class ShiftWriteService
 {
     public function __construct(
         private readonly \App\Services\External\ExternalWriteGuard $writeGuard,
-        private readonly HumanityClientInterface $humanity,
         private readonly HumanityPositionResolver $positions,
-        private readonly HumanitySyncLogger $syncLog,
         private readonly ShiftTimeResolver $times,
         private readonly StoreTimezoneResolver $timezones,
         private readonly WeekResolver $weeks,
@@ -52,8 +43,6 @@ class ShiftWriteService
         private readonly AvailabilityProjector $availability,
         private readonly EmployeeSyncRequestService $syncRequests,
         private readonly HumanityEmployeeLinker $employeeLinker,
-        private readonly PendingShiftSyncService $pendingSync,
-        private readonly ShiftFingerprint $fingerprint,
         private readonly OperationsEventFactory $events,
         private readonly OperationsOutboxService $outbox,
     ) {
@@ -86,51 +75,12 @@ class ShiftWriteService
 
         $humanityEmployeeId = $this->requireHumanityLink($employee, $store, $request);
 
-        $payload = new HumanityShiftPayload(
-            locationId: $locationId,
-            positionId: $positionId,
-            startsLocal: $time->startsLocal,
-            endsLocal: $time->endsLocal,
-            employeeIds: [$humanityEmployeeId],
-            title: $data['label'] ?? null,
-            note: $data['note'] ?? null,
-            slots: (int) ($data['slots'] ?? 1),
-        );
-
-        $log = $this->syncLog->begin(
-            entityType: 'shift',
-            operation: 'create',
-            storeId: (int) $store->id,
-        );
-
-        $result = null;
-        $throttle = null;
-
-        try {
-            $result = $this->humanity->createShift($payload);
-        } catch (HumanityRateLimitException $e) {
-            // The ONLY failure that still produces a local shift. A throttle is
-            // not the manager's mistake and redoing it changes nothing, so the
-            // schedule is saved and owed to Humanity instead of lost. Every
-            // other error below still rejects the write outright.
-            $this->syncLog->failed($log, $e);
-            $throttle = $e;
-        } catch (\Throwable $e) {
-            $this->syncLog->failed($log, $e);
-
-            throw $e;
-        }
-
-        if ($throttle === null) {
-            $this->syncLog->succeeded($log, $result->shiftId);
-        }
-
-        return DB::transaction(function () use ($store, $employee, $time, $data, $locationId, $positionId, $result, $throttle, $humanityEmployeeId, $request) {
+        return DB::transaction(function () use ($store, $employee, $time, $data, $locationId, $positionId, $humanityEmployeeId, $request) {
             $shift = Shift::query()->create(array_merge($time->toAttributes(), [
                 'store_id' => $store->id,
                 'humanity_location_id' => $locationId,
                 'humanity_position_id' => $positionId,
-                'humanity_shift_id' => $result?->shiftId,
+                'humanity_shift_id' => null,
                 'label' => $data['label'] ?? null,
                 'shift_type' => $data['shift_type'] ?? 'custom',
                 'note' => $data['note'] ?? null,
@@ -139,7 +89,7 @@ class ShiftWriteService
                 'origin' => Shift::ORIGIN_OPERATIONS,
                 'recurring_group_id' => $data['recurring_group_id'] ?? null,
                 'created_by_user_id' => $request?->user()?->id,
-                'sync_status' => $throttle === null ? Shift::SYNC_SYNCED : Shift::SYNC_PENDING,
+                'sync_status' => Shift::SYNC_DRAFT,
             ]));
 
             $shift->assignments()->create([
@@ -148,20 +98,9 @@ class ShiftWriteService
                 'status' => 'assigned',
             ]);
 
-            if ($throttle !== null) {
-                // Sets the retry clock. Done after the assignment exists, so
-                // the sweep rebuilding the payload from this row finds its
-                // staffing.
-                $this->pendingSync->markPending($shift, $throttle);
-            }
-
-            $shift->update([
-                'humanity_hash' => $this->fingerprint->forLocalShift($shift->fresh(), [$humanityEmployeeId]),
-            ]);
-
             $this->recordEvent('operations.v1.shift.created', [
                 'shift_id' => $shift->id,
-                'humanity_shift_id' => $result?->shiftId,
+                'humanity_shift_id' => null,
                 'store_number' => $store->store_number,
                 'employee_id' => $employee->id,
                 'shift_date' => $time->shiftDate,
@@ -173,7 +112,8 @@ class ShiftWriteService
 
     /**
      * Update times/label/note, and optionally move the shift to a different
-     * employee (which in Humanity is an unassign + assign, not a field edit).
+     * employee. Local only: the shift goes back to `draft`, and the next publish
+     * makes Humanity match it, staffing included.
      */
     public function update(Store $store, Shift $shift, array $data, ?Request $request = null): Shift
     {
@@ -201,86 +141,27 @@ class ShiftWriteService
 
         $this->guard($store, $employee, $time, $settings, (bool) ($data['force'] ?? false), $shift->id);
 
-        $locationId = $shift->humanity_location_id ?: $this->positions->locationId($store);
         $positionId = filled($data['position_label'] ?? null)
             ? $this->positions->positionId($store, $employee, (string) $data['position_label'])
             : ($shift->humanity_position_id ?: $this->positions->positionId($store, $employee));
 
         $humanityEmployeeId = $this->requireHumanityLink($employee, $store, $request);
 
-        $payload = new HumanityShiftPayload(
-            locationId: $locationId,
-            positionId: $positionId,
-            startsLocal: $time->startsLocal,
-            endsLocal: $time->endsLocal,
-            employeeIds: [$humanityEmployeeId],
-            title: $data['label'] ?? $shift->label,
-            note: $data['note'] ?? $shift->note,
-            slots: (int) ($data['slots'] ?? $shift->slots),
-        );
-
-        $log = $this->syncLog->begin(
-            entityType: 'shift',
-            operation: 'update',
-            entityId: (int) $shift->id,
-            storeId: (int) $store->id,
-            humanityId: $shift->humanity_shift_id,
-        );
-
-        $throttle = null;
-
-        try {
-            $result = $this->humanity->updateShift((string) $shift->humanity_shift_id, $payload);
-
-            // Reassignment is a separate call: updateShift does not touch
-            // staffing in Humanity, only the shift's own fields.
-            if ((int) $assignment->employee_id !== (int) $employee->id) {
-                if ($assignment->humanity_employee_id) {
-                    $this->humanity->unassignEmployees((string) $shift->humanity_shift_id, [$assignment->humanity_employee_id]);
-                }
-
-                $result = $this->humanity->assignEmployees(
-                    (string) $shift->humanity_shift_id,
-                    [$humanityEmployeeId],
-                    (bool) ($data['force'] ?? false)
-                );
-            }
-        } catch (HumanityRateLimitException $e) {
-            // As in create(): the edit is kept locally and owed to Humanity.
-            // The sweep rebuilds the payload from the row, so it pushes this
-            // edit — not a stale one — whenever the account frees up.
-            $this->syncLog->failed($log, $e);
-            $throttle = $e;
-        } catch (\Throwable $e) {
-            $this->syncLog->failed($log, $e);
-
-            throw $e;
-        }
-
-        if ($throttle === null) {
-            $this->syncLog->succeeded($log, $result->shiftId);
-        }
-
-        return DB::transaction(function () use ($shift, $assignment, $employee, $time, $data, $positionId, $throttle, $humanityEmployeeId, $store, $request) {
+        return DB::transaction(function () use ($shift, $assignment, $employee, $time, $data, $positionId, $humanityEmployeeId, $store, $request) {
             $shift->update(array_merge($time->toAttributes(), [
                 'humanity_position_id' => $positionId,
                 'label' => $data['label'] ?? $shift->label,
                 'shift_type' => $data['shift_type'] ?? $shift->shift_type,
                 'note' => array_key_exists('note', $data) ? $data['note'] : $shift->note,
                 'slots' => (int) ($data['slots'] ?? $shift->slots),
+                'sync_status' => Shift::SYNC_DRAFT,
+                'sync_attempts' => 0,
+                'sync_next_attempt_at' => null,
             ]));
 
             $assignment->update([
                 'employee_id' => $employee->id,
                 'humanity_employee_id' => $humanityEmployeeId,
-            ]);
-
-            if ($throttle !== null) {
-                $this->pendingSync->markPending($shift, $throttle);
-            }
-
-            $shift->update([
-                'humanity_hash' => $this->fingerprint->forLocalShift($shift->fresh(), [$humanityEmployeeId]),
             ]);
 
             $this->recordEvent('operations.v1.shift.updated', [
@@ -295,53 +176,24 @@ class ShiftWriteService
         });
     }
 
+    /**
+     * Remove a shift. One Humanity never had is simply gone. One it has stays
+     * soft-deleted as `draft`, so the next publish deletes it there too; until
+     * then employees still see the published version, which is the point of
+     * publishing.
+     */
     public function delete(Store $store, Shift $shift, ?Request $request = null): void
     {
         $this->writeGuard->assertAllowed((string) $store->store_number);
 
-        $log = $this->syncLog->begin(
-            entityType: 'shift',
-            operation: 'delete',
-            entityId: (int) $shift->id,
-            storeId: (int) $store->id,
-            humanityId: $shift->humanity_shift_id,
-        );
-
-        $throttle = null;
-
-        try {
-            if ($shift->humanity_shift_id) {
-                $this->humanity->deleteShift((string) $shift->humanity_shift_id);
-            }
-        } catch (HumanityRateLimitException $e) {
-            // The one exception to the rule below. The shift IS soft-deleted
-            // locally and marked owed, so the manager's removal sticks and the
-            // sweep completes it upstream. The divergence is bounded and
-            // tracked, unlike the silent kind the rethrow below prevents.
-            $this->syncLog->failed($log, $e);
-            $throttle = $e;
-        } catch (\Throwable $e) {
-            $this->syncLog->failed($log, $e);
-
-            // Never soft-delete locally when the remote delete failed: that
-            // produces a shift invisible to managers but still live for the
-            // employee, which is the worst divergence available.
-            throw $e;
-        }
-
-        if ($throttle === null) {
-            $this->syncLog->succeeded($log, $shift->humanity_shift_id);
-        }
-
-        DB::transaction(function () use ($shift, $store, $throttle, $request) {
+        DB::transaction(function () use ($shift, $store, $request) {
             $shift->assignments()->delete();
 
-            if ($throttle !== null) {
-                // Recorded BEFORE the soft delete: markPending saves the row,
-                // and saving a trashed model would otherwise resurrect nothing
-                // but confuse the ordering of deleted_at against sync state.
-                $this->pendingSync->markPending($shift, $throttle);
-            }
+            $shift->forceFill([
+                'sync_status' => $shift->humanity_shift_id === null ? Shift::SYNC_SYNCED : Shift::SYNC_DRAFT,
+                'sync_attempts' => 0,
+                'sync_next_attempt_at' => null,
+            ])->save();
 
             $shift->delete();
 
