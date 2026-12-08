@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\Api\ReportDatasetController;
+use App\Http\Controllers\Api\V1\AbsenceReasonController;
 use App\Http\Controllers\Api\V1\ActualShiftController;
 use App\Http\Controllers\Api\V1\AvailabilityController;
 use App\Http\Controllers\Api\V1\ClockController;
@@ -11,6 +12,7 @@ use App\Http\Controllers\Api\V1\PublishedScheduleController;
 use App\Http\Controllers\Api\V1\ScheduleBulkController;
 use App\Http\Controllers\Api\V1\ScheduleController;
 use App\Http\Controllers\Api\V1\ScheduleTemplateController;
+use App\Http\Controllers\Api\V1\ShiftAssignmentController;
 use App\Http\Controllers\Api\V1\ShiftController;
 use App\Http\Controllers\Api\V1\ShiftPresetController;
 use App\Http\Controllers\Api\V1\SkillController;
@@ -42,6 +44,13 @@ Route::prefix('v1')->middleware(['throttle:api', 'auth.token.store'])->group(fun
     Route::post('skills', [SkillController::class, 'store'])->name('api.v1.skills.store');
     Route::post('skills/{skillId}', [SkillController::class, 'update'])->whereNumber('skillId')->name('api.v1.skills.update');
     Route::delete('skills/{skillId}', [SkillController::class, 'destroy'])->whereNumber('skillId')->name('api.v1.skills.destroy');
+
+    // ---- the absence reasons list (shared by every store; edited by the head) --
+    // Read with ?stores=<store number> so pizzasys can check the store; see the
+    // Operations auth-rule seeder.
+    Route::get('absence-reasons', [AbsenceReasonController::class, 'index'])->name('api.v1.absence-reasons.index');
+    Route::post('absence-reasons', [AbsenceReasonController::class, 'store'])->name('api.v1.absence-reasons.store');
+    Route::post('absence-reasons/{reasonId}', [AbsenceReasonController::class, 'update'])->whereNumber('reasonId')->name('api.v1.absence-reasons.update');
 
     // Employees of several stores (?storeIds[]=…) against every skill. Store-less
     // like hiring's all-stores employee list; pizzasys checks each store asked for.
@@ -91,6 +100,19 @@ Route::prefix('v1')->middleware(['throttle:api', 'auth.token.store'])->group(fun
         // then flip it, which momentarily recorded the opposite of the truth.
         Route::post('shift-assignments/{assignmentId}/absent-actual', [ActualShiftController::class, 'absentPlanned'])
             ->whereNumber('assignmentId')->name('api.v1.actual-shifts.absent-planned');
+
+        /*
+         | One employee's place on a shift (the assignment id is the grid card's
+         | id). A call-off keeps the person on the shift as `released`, with the
+         | absence and its reason; a cover is a new assignment pointing back at
+         | it. Both reach Humanity at once on a published week.
+         */
+        Route::post('shift-assignments/{assignmentId}/call-off', [ShiftAssignmentController::class, 'callOff'])
+            ->whereNumber('assignmentId')->name('api.v1.shift-assignments.call-off');
+        Route::delete('shift-assignments/{assignmentId}/call-off', [ShiftAssignmentController::class, 'undoCallOff'])
+            ->whereNumber('assignmentId')->name('api.v1.shift-assignments.undo-call-off');
+        Route::post('shift-assignments/{assignmentId}/cover', [ShiftAssignmentController::class, 'cover'])
+            ->whereNumber('assignmentId')->name('api.v1.shift-assignments.cover');
 
         // ---- availability & time off ----------------------------------------
         Route::get('availability', [AvailabilityController::class, 'index'])->name('api.v1.availability.index');

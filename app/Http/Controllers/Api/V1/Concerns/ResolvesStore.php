@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\V1\Concerns;
 
+use App\Models\ShiftAssignment;
 use App\Models\Store;
 use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
 
@@ -20,5 +21,20 @@ trait ResolvesStore
         }
 
         return $store;
+    }
+
+    /** An assignment, only if its shift belongs to this store. */
+    protected function findAssignment(int $storeId, int $assignmentId): ShiftAssignment
+    {
+        $assignment = ShiftAssignment::query()
+            ->with('shift')
+            ->whereHas('shift', fn ($query) => $query->forStore($storeId))
+            ->find($assignmentId);
+
+        if ($assignment === null) {
+            throw new NotFoundHttpException("Shift assignment {$assignmentId} not found.");
+        }
+
+        return $assignment;
     }
 }

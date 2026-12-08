@@ -3,6 +3,7 @@
 namespace App\Services\Humanity;
 
 use App\Models\Shift;
+use App\Models\ShiftAssignment;
 use App\Services\Humanity\Dto\HumanityShiftPayload;
 use App\Services\Humanity\Exceptions\HumanityRateLimitException;
 use App\Services\Scheduling\ShiftFingerprint;
@@ -213,7 +214,9 @@ class PendingShiftSyncService
             return;
         }
 
+        // Only who is working it: a called-off employee must not be put back.
         $employeeIds = $shift->assignments()
+            ->where('status', ShiftAssignment::STATUS_ASSIGNED)
             ->whereNotNull('humanity_employee_id')
             ->pluck('humanity_employee_id')
             ->map(fn ($id) => (string) $id)

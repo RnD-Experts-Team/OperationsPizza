@@ -235,7 +235,7 @@ class ActualShiftWorkflowTest extends TestCase
         $id = $this->postJson("/api/v1/stores/03759-00001/shift-assignments/{$assignment->id}/confirm-actual", [], $this->headers())
             ->assertCreated()->json('data.id');
 
-        $this->postJson("/api/v1/stores/03759-00001/actual-shifts/{$id}/absent", ['note' => 'no show'], $this->headers())
+        $this->postJson("/api/v1/stores/03759-00001/actual-shifts/{$id}/absent", ['absence_reason_id' => 4, 'note' => 'no show'], $this->headers())
             ->assertOk();
 
         // A manager corrects the note on the absence.
@@ -253,7 +253,7 @@ class ActualShiftWorkflowTest extends TestCase
         $id = $this->postJson("/api/v1/stores/03759-00001/shift-assignments/{$assignment->id}/confirm-actual", [], $this->headers())
             ->json('data.id');
 
-        $this->postJson("/api/v1/stores/03759-00001/actual-shifts/{$id}/absent", [], $this->headers())->assertOk();
+        $this->postJson("/api/v1/stores/03759-00001/actual-shifts/{$id}/absent", ['absence_reason_id' => 4], $this->headers())->assertOk();
 
         $this->postJson("/api/v1/stores/03759-00001/actual-shifts/{$id}", [
             'start_time' => '11:00',
@@ -269,7 +269,7 @@ class ActualShiftWorkflowTest extends TestCase
         $id = $this->postJson("/api/v1/stores/03759-00001/shift-assignments/{$assignment->id}/confirm-actual", [], $this->headers())
             ->json('data.id');
 
-        $this->postJson("/api/v1/stores/03759-00001/actual-shifts/{$id}/absent", [], $this->headers())->assertOk();
+        $this->postJson("/api/v1/stores/03759-00001/actual-shifts/{$id}/absent", ['absence_reason_id' => 4], $this->headers())->assertOk();
 
         // The manager was wrong — they did turn up. An explicit status wins.
         $this->postJson("/api/v1/stores/03759-00001/shift-assignments/{$assignment->id}/confirm-actual", [], $this->headers())
@@ -410,6 +410,7 @@ class ActualShiftWorkflowTest extends TestCase
         $this->assertCount(1, $this->tcpSegments());
 
         $this->postJson("/api/v1/stores/03759-00001/actual-shifts/{$id}/absent", [
+            'absence_reason_id' => 4,
             'note' => 'never turned up',
         ], $this->headers())->assertOk();
 
@@ -530,6 +531,7 @@ class ActualShiftWorkflowTest extends TestCase
         $before = count($this->tcp->calls);
 
         $this->postJson("/api/v1/stores/03759-00001/shift-assignments/{$assignment->id}/absent-actual", [
+            'absence_reason_id' => 4,
             'note' => 'no call, no show',
         ], $this->headers())->assertCreated()
             ->assertJsonPath('data.review_state', ActualShift::REVIEW_ABSENT);
@@ -622,7 +624,7 @@ class ActualShiftWorkflowTest extends TestCase
     {
         $id = $this->adHocCoverage();
 
-        $this->postJson("/api/v1/stores/03759-00001/actual-shifts/{$id}/absent", [], $this->headers())->assertOk();
+        $this->postJson("/api/v1/stores/03759-00001/actual-shifts/{$id}/absent", ['absence_reason_id' => 4], $this->headers())->assertOk();
         $this->assertSame(ActualShift::REVIEW_ABSENT, ActualShift::query()->find($id)->review_state);
         $this->assertCount(0, $this->tcpSegments());
 

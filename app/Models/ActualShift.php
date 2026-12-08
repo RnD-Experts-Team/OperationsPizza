@@ -61,8 +61,8 @@ class ActualShift extends Model
         'store_id', 'employee_id', 'shift_assignment_id', 'shift_date',
         'start_time', 'end_time', 'starts_at_utc', 'ends_at_utc',
         'duration_minutes', 'crosses_midnight', 'is_open', 'label', 'shift_type',
-        'time_variance', 'review_state', 'needs_attention', 'grouping_pinned',
-        'manager_note', 'reviewed_by_user_id', 'reviewed_at',
+        'time_variance', 'review_state', 'absence_reason_id', 'called_off_at',
+        'needs_attention', 'grouping_pinned', 'manager_note', 'reviewed_by_user_id', 'reviewed_at',
     ];
 
     protected function casts(): array
@@ -77,6 +77,7 @@ class ActualShift extends Model
             'needs_attention' => 'boolean',
             'grouping_pinned' => 'boolean',
             'reviewed_at' => 'datetime',
+            'called_off_at' => 'datetime',
         ];
     }
 
@@ -95,6 +96,11 @@ class ActualShift extends Model
     public function employee(): BelongsTo
     {
         return $this->belongsTo(Employee::class);
+    }
+
+    public function absenceReason(): BelongsTo
+    {
+        return $this->belongsTo(AbsenceReason::class);
     }
 
     /**
@@ -119,6 +125,20 @@ class ActualShift extends Model
                 fn (TcpWorkSegment $segment) => $segment->isFromClock()
             ) ? self::SOURCE_TIMECLOCK : self::SOURCE_MANUAL,
         );
+    }
+
+    /**
+     * How long before the shift they told us, in minutes — DERIVED, never
+     * stored. Negative when they told us after it had started; null for a no
+     * call, no show.
+     */
+    public function noticeMinutes(): ?int
+    {
+        if ($this->called_off_at === null || $this->starts_at_utc === null) {
+            return null;
+        }
+
+        return (int) round(($this->starts_at_utc->getTimestamp() - $this->called_off_at->getTimestamp()) / 60);
     }
 
     /** Shifts still being worked â€” somebody is on the clock. */

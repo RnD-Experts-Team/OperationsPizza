@@ -5,11 +5,12 @@ namespace App\Http\Controllers\Api\V1;
 use App\Http\Controllers\Api\V1\Concerns\ResolvesStore;
 use App\Http\Controllers\Controller;
 use App\Models\ActualShift;
-use App\Models\ShiftAssignment;
 use App\Services\Scheduling\ActualShiftRollup;
 use App\Services\Scheduling\ActualShiftService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\Rules\Exists;
 use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
 
 class ActualShiftController extends Controller
@@ -66,6 +67,8 @@ class ActualShiftController extends Controller
             // accepted: it is derived from the data on every write, and letting
             // a client assert it is how the two drift apart.
             'review_state' => ['sometimes', 'in:worked,absent'],
+            // Every absence says why; see absent().
+            'absence_reason_id' => ['required_if:review_state,absent', 'nullable', 'integer', $this->activeReason()],
         ]);
 
         // array_key_exists, not `??`: these two are nullable, and sending an
@@ -93,6 +96,7 @@ class ActualShiftController extends Controller
             'shift_type' => $validated['shift_type'] ?? $actual->shift_type,
             'note' => $keep('note', $actual->manager_note),
             'review_state' => $validated['review_state'] ?? null,
+            'absence_reason_id' => $validated['absence_reason_id'] ?? null,
         ], $request->user()?->id);
 
         return response()->json(['data' => $this->actuals->present($updated)]);
@@ -100,6 +104,11 @@ class ActualShiftController extends Controller
 
     public function absent(Request $request, string $storeId, int $actualId): JsonResponse
     {
+        $validated = $request->validate([
+            'absence_reason_id' => ['required', 'integer', $this->activeReason()],
+            'note' => ['nullable', 'string', 'max:2000'],
+        ]);
+
         $store = $this->resolveStore($storeId);
         $actual = $this->findActual((int) $store->id, $actualId);
 
@@ -108,7 +117,8 @@ class ActualShiftController extends Controller
         $updated = $this->actuals->markAbsentEntry(
             $store,
             $actual,
-            $request->input('note', $actual->manager_note),
+            (int) $validated['absence_reason_id'],
+            $validated['note'] ?? $actual->manager_note,
             $request->user()?->id,
         );
 
@@ -174,31 +184,29 @@ class ActualShiftController extends Controller
      */
     public function absentPlanned(Request $request, string $storeId, int $assignmentId): JsonResponse
     {
+        $validated = $request->validate([
+            'absence_reason_id' => ['required', 'integer', $this->activeReason()],
+            'note' => ['nullable', 'string', 'max:2000'],
+        ]);
+
         $store = $this->resolveStore($storeId);
         $assignment = $this->findAssignment($store->id, $assignmentId);
 
         $actual = $this->actuals->markAbsent(
             $store,
             $assignment,
-            $request->input('note'),
+            (int) $validated['absence_reason_id'],
+            $validated['note'] ?? null,
             $request->user()?->id,
         );
 
         return response()->json(['data' => $this->actuals->present($actual)], 201);
     }
 
-    private function findAssignment(int $storeId, int $assignmentId): ShiftAssignment
+    /** A reason that exists and has not been retired. */
+    private function activeReason(): Exists
     {
-        $assignment = ShiftAssignment::query()
-            ->with('shift')
-            ->whereHas('shift', fn ($query) => $query->forStore($storeId))
-            ->find($assignmentId);
-
-        if ($assignment === null) {
-            throw new NotFoundHttpException("Shift assignment {$assignmentId} not found.");
-        }
-
-        return $assignment;
+        return Rule::exists('absence_reasons', 'id')->where('is_active', true);
     }
 
     public function destroy(string $storeId, int $actualId): JsonResponse

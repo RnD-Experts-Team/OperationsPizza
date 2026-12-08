@@ -396,7 +396,7 @@ class BulkAndTemplateTest extends TestCase
         $assignment = Shift::query()->first()->assignments()->first();
 
         app(ActualShiftService::class)->confirmPlanned($this->store, $assignment);
-        app(ActualShiftService::class)->markAbsent($this->store, $assignment, 'No call, no show');
+        app(ActualShiftService::class)->markAbsent($this->store, $assignment, 4, 'No call, no show');
 
         $this->assertSame(1, ActualShift::query()->count());
         $this->assertSame(ActualShift::REVIEW_ABSENT, ActualShift::sole()->review_state);

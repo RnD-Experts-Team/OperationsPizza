@@ -33,6 +33,8 @@ class ConflictDetector
         return ShiftAssignment::query()
             ->with('shift')
             ->where('employee_id', $employeeId)
+            // A called-off shift is not worked, so it blocks nothing.
+            ->where('status', ShiftAssignment::STATUS_ASSIGNED)
             ->whereHas('shift', function ($query) use ($startsAtUtc, $endsAtUtc, $ignoreShiftId) {
                 $query->overlapping($startsAtUtc, $endsAtUtc);
 
@@ -72,7 +74,9 @@ class ConflictDetector
      */
     public function pairsIn(Collection $assignments): array
     {
-        $byEmployee = $assignments->groupBy('employee_id');
+        $byEmployee = $assignments
+            ->where('status', ShiftAssignment::STATUS_ASSIGNED)
+            ->groupBy('employee_id');
         $pairs = [];
 
         foreach ($byEmployee as $employeeId => $group) {

@@ -71,8 +71,19 @@ class ActualShiftService
         ], $userId);
     }
 
-    public function markAbsent(Store $store, ShiftAssignment $assignment, ?string $note = null, ?int $userId = null): ActualShift
-    {
+    /**
+     * `$calledOffAt` is when the employee told us (UTC); null for a no call, no
+     * show. It is only written when passed, so re-marking an absence never
+     * erases the time a call-off was recorded.
+     */
+    public function markAbsent(
+        Store $store,
+        ShiftAssignment $assignment,
+        int $absenceReasonId,
+        ?string $note = null,
+        ?int $userId = null,
+        ?\DateTimeInterface $calledOffAt = null,
+    ): ActualShift {
         $shift = $assignment->shift;
 
         return $this->upsert($store, [
@@ -84,6 +95,8 @@ class ActualShiftService
             'label' => $shift->label,
             'shift_type' => $shift->shift_type,
             'review_state' => ActualShift::REVIEW_ABSENT,
+            'absence_reason_id' => $absenceReasonId,
+            'called_off_at' => $calledOffAt,
             'note' => $note,
         ], $userId);
     }
@@ -95,7 +108,7 @@ class ActualShiftService
      * absence has to reach TCP too: the segments are deleted there, and a
      * verdict flipped only in our own table would be paid out anyway.
      */
-    public function markAbsentEntry(Store $store, ActualShift $actual, ?string $note = null, ?int $userId = null): ActualShift
+    public function markAbsentEntry(Store $store, ActualShift $actual, int $absenceReasonId, ?string $note = null, ?int $userId = null): ActualShift
     {
         return $this->upsert($store, [
             'id' => (int) $actual->id,
@@ -107,6 +120,7 @@ class ActualShiftService
             'label' => $actual->label,
             'shift_type' => $actual->shift_type,
             'review_state' => ActualShift::REVIEW_ABSENT,
+            'absence_reason_id' => $absenceReasonId,
             'note' => $note ?? $actual->manager_note,
         ], $userId);
     }
@@ -356,6 +370,10 @@ class ActualShiftService
             // reader looks at.
             'time_variance' => ActualShift::VARIANCE_MATCHES,
             'review_state' => ActualShift::REVIEW_ABSENT,
+            'absence_reason_id' => $data['absence_reason_id'] ?? $rollup->absence_reason_id,
+            'called_off_at' => array_key_exists('called_off_at', $data) && $data['called_off_at'] !== null
+                ? $data['called_off_at']
+                : $rollup->called_off_at,
             // A human has just stated this outright. Nothing to flag.
             'needs_attention' => false,
             'manager_note' => $data['note'] ?? $rollup->manager_note,
@@ -395,6 +413,11 @@ class ActualShiftService
         }
 
         $rollup->review_state = $reviewState;
+
+        // Out of an absence, the reason and the call go with it.
+        $rollup->absence_reason_id = null;
+        $rollup->called_off_at = null;
+
         $rollup->manager_note = $data['note'] ?? $rollup->manager_note;
         $rollup->reviewed_by_user_id = $userId;
         $rollup->reviewed_at = now();
@@ -629,7 +652,7 @@ class ActualShiftService
 
     public function present(ActualShift $actual, ?int $dayIndex = null): array
     {
-        $actual->loadMissing('segments');
+        $actual->loadMissing('segments', 'absenceReason');
 
         return [
             'id' => (string) $actual->id,
@@ -647,6 +670,13 @@ class ActualShiftService
             'type' => $actual->shift_type,
             'time_variance' => $actual->time_variance,
             'review_state' => $actual->review_state,
+            // Null on an absence recorded before reasons existed, and on any
+            // entry that is not an absence.
+            'absence_reason_id' => $actual->absence_reason_id === null ? null : (string) $actual->absence_reason_id,
+            'absence_reason' => $actual->absenceReason?->name,
+            'called_off_at' => $actual->called_off_at?->toIso8601String(),
+            // Derived, never stored: how long before the shift they told us.
+            'notice_minutes' => $actual->noticeMinutes(),
             'needs_attention' => (bool) $actual->needs_attention,
             'grouping_pinned' => (bool) $actual->grouping_pinned,
             'note' => $actual->manager_note,

@@ -7,6 +7,7 @@ use App\Models\Employee;
 use App\Models\HumanityPosition;
 use App\Models\PublishedSchedule;
 use App\Models\Shift;
+use App\Models\ShiftAssignment;
 use App\Models\Store;
 use App\Models\TimeOff;
 use Carbon\CarbonImmutable;
@@ -72,8 +73,15 @@ class ScheduleWeekAssembler
             ? []
             : $this->actualShiftDtos($store, $from, $to, $weekStart, $employeeIds);
 
+        // Hours, cost and overtime count who is working. A called-off card stays
+        // in `shifts` so the grid can show it, but nobody is paid for it.
+        $workingDtos = array_values(array_filter(
+            $shiftDtos,
+            fn (array $dto) => $dto['assignment_status'] === ShiftAssignment::STATUS_ASSIGNED
+        ));
+
         $laborCost = $this->labor->totalFor(
-            collect($shiftDtos)->map(fn (array $dto) => [
+            collect($workingDtos)->map(fn (array $dto) => [
                 'employee_id' => (int) $dto['employee_id'],
                 'shift_date' => $dto['shift_date'],
                 'duration_minutes' => (int) $dto['duration_minutes'],
@@ -112,8 +120,8 @@ class ScheduleWeekAssembler
             'time_off' => $this->timeOffDtos($store, $from, $to, $weekStart, $employeeIds),
             'published' => $this->publishedDto($store, $from),
             'unpublished' => $this->unpublishedDto($store, $from, $to),
-            'stats' => $this->shifts->stats($shiftDtos, count($employeeDtos), $laborCost),
-            'overtime_employee_ids' => $this->shifts->overtimeEmployeeIds($shiftDtos, $overtimeThresholdMinutes),
+            'stats' => $this->shifts->stats($workingDtos, count($employeeDtos), $laborCost),
+            'overtime_employee_ids' => $this->shifts->overtimeEmployeeIds($workingDtos, $overtimeThresholdMinutes),
             'conflicts' => $this->conflicts->pairsIn($assignments),
         ];
     }
@@ -175,7 +183,7 @@ class ScheduleWeekAssembler
         // `segments` is eager-loaded because source() is derived from it, and a
         // full week of actuals would otherwise be a query per row.
         return ActualShift::query()
-            ->with('segments')
+            ->with(['segments', 'absenceReason'])
             ->where('store_id', $store->id)
             ->whereDate('shift_date', '>=', $from)
             ->whereDate('shift_date', '<=', $to)

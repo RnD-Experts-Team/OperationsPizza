@@ -92,7 +92,7 @@ class ShiftController extends Controller
             $this->weeks->weekStartDow($settings)
         );
 
-        $assignments = $shift->assignments()->with('shift')->get();
+        $assignments = $shift->assignments()->where('status', 'assigned')->with('shift')->get();
 
         $dtos = $this->query->toDtos($assignments, $weekStart);
 
