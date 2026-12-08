@@ -29,7 +29,7 @@ class ShiftQueryService
         // when a throttle cuts a run short the schedule must degrade from the
         // END of the week — losing Sunday is survivable, losing Monday is not.
         return ShiftAssignment::query()
-            ->with(['shift', 'employee'])
+            ->with(['shift', 'employee', 'actualShift.absenceReason'])
             ->whereHas('shift', fn ($query) => $query
                 ->forStore((int) $store->id)
                 ->inDateRange($from, $to))
@@ -58,6 +58,16 @@ class ShiftQueryService
                     'shift_id' => (int) $shift->id,
                     'humanity_shift_id' => $shift->humanity_shift_id,
                     'employee_id' => (string) $assignment->employee_id,
+                    // assigned | released. A released card is a call-off: drawn
+                    // struck through, and not counted in hours or cost.
+                    'assignment_status' => $assignment->status,
+                    // The called-off assignment this card covers, if it is a cover.
+                    'covers_assignment_id' => $assignment->covers_assignment_id === null
+                        ? null
+                        : (string) $assignment->covers_assignment_id,
+                    'call_off' => $assignment->status === ShiftAssignment::STATUS_RELEASED
+                        ? $this->callOff($assignment)
+                        : null,
                     'shift_date' => $shift->shift_date?->toDateString(),
                     // Computed per request; never stored.
                     'day_index' => $this->weeks->dayIndexFor(
@@ -91,6 +101,24 @@ class ShiftQueryService
             })
             ->values()
             ->all();
+    }
+
+    /** Why and when a released assignment was called off; null if no absence is on file. */
+    private function callOff(ShiftAssignment $assignment): ?array
+    {
+        $actual = $assignment->actualShift;
+
+        if ($actual === null) {
+            return null;
+        }
+
+        return [
+            'absence_reason_id' => $actual->absence_reason_id === null ? null : (string) $actual->absence_reason_id,
+            'absence_reason' => $actual->absenceReason?->name,
+            'called_off_at' => $actual->called_off_at?->toIso8601String(),
+            'notice_minutes' => $actual->noticeMinutes(),
+            'note' => $actual->manager_note,
+        ];
     }
 
     /**

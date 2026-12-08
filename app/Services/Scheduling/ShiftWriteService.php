@@ -5,6 +5,7 @@ namespace App\Services\Scheduling;
 use App\Jobs\PublishOutboxEventJob;
 use App\Models\Employee;
 use App\Models\Shift;
+use App\Models\ShiftAssignment;
 use App\Models\Store;
 use App\Services\Humanity\HumanityEmployeeLinker;
 use App\Services\Humanity\HumanityPositionResolver;
@@ -122,7 +123,9 @@ class ShiftWriteService
         $settings = $store->settings();
         $timezone = $this->timezones->for($store);
 
-        $assignment = $shift->assignments()->first();
+        // The ACTIVE assignment. A called-off one stays on the shift as
+        // `released`, so first() could hand back the person who is not working it.
+        $assignment = $shift->assignments()->where('status', ShiftAssignment::STATUS_ASSIGNED)->first();
 
         if ($assignment === null) {
             throw new SchedulingException('This shift has no assignment to update.', 'SHIFT_UNASSIGNED', 422);
@@ -203,6 +206,30 @@ class ShiftWriteService
                 'store_number' => $store->store_number,
             ], $request);
         });
+    }
+
+    /**
+     * What a NEW assignment on an existing shift has to pass: the employee
+     * belongs to the store, is free (no overlap, availability, time off), and is
+     * linked to Humanity. The same checks a shift create makes — used to cover a
+     * called-off shift, which adds a person without writing the shift itself.
+     *
+     * @return array{0: Employee, 1: string} the employee and their Humanity id
+     */
+    public function prepareAssignee(Store $store, Shift $shift, int $employeeId, bool $force = false, ?Request $request = null): array
+    {
+        $employee = $this->resolveEmployee($store, $employeeId);
+
+        $time = $this->times->resolve(
+            $shift->shift_date->toDateString(),
+            $shift->start_time,
+            $shift->end_time,
+            $this->timezones->for($store)
+        );
+
+        $this->guard($store, $employee, $time, $store->settings(), $force);
+
+        return [$employee, $this->requireHumanityLink($employee, $store, $request)];
     }
 
     // ------------------------------------------------------------------ guards

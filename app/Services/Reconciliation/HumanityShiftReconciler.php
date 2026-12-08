@@ -352,7 +352,11 @@ class HumanityShiftReconciler
             $keep[] = $employeeId;
         }
 
+        // Only who is working it. A released (called-off) assignment is not in
+        // Humanity any more by design, and removing it here would erase the
+        // call-off.
         $shift->assignments()
+            ->where('status', 'assigned')
             ->when($keep !== [], fn ($query) => $query->whereNotIn('employee_id', $keep))
             ->delete();
     }
