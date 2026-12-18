@@ -5,9 +5,11 @@ use App\Http\Controllers\Api\V1\AbsenceReasonController;
 use App\Http\Controllers\Api\V1\ActualShiftController;
 use App\Http\Controllers\Api\V1\AvailabilityController;
 use App\Http\Controllers\Api\V1\ClockController;
+use App\Http\Controllers\Api\V1\EmployeeAbsenceController;
 use App\Http\Controllers\Api\V1\EmployeeSkillController;
 use App\Http\Controllers\Api\V1\EmployeeSyncController;
 use App\Http\Controllers\Api\V1\HealthController;
+use App\Http\Controllers\Api\V1\PerfectDayFeedController;
 use App\Http\Controllers\Api\V1\PublishedScheduleController;
 use App\Http\Controllers\Api\V1\ScheduleBulkController;
 use App\Http\Controllers\Api\V1\ScheduleController;
@@ -183,6 +185,9 @@ Route::prefix('v1')->middleware(['throttle:api', 'auth.token.store'])->group(fun
             Route::post('employees/{employeeId}/break-end', [ClockController::class, 'breakEnd'])->whereNumber('employeeId')->middleware('throttle:clocking')->name('api.v1.clock.break-end');
         }
 
+        // ---- an employee's absences at this store (the profile's notes tab) --
+        Route::get('employees/{employeeId}/absences', [EmployeeAbsenceController::class, 'index'])->whereNumber('employeeId')->name('api.v1.employee-absences.index');
+
         // ---- employee skills (one rating per employee, seen from any store) --
         Route::get('employees/{employeeId}/skills', [EmployeeSkillController::class, 'index'])->whereNumber('employeeId')->name('api.v1.employee-skills.index');
         Route::post('employees/{employeeId}/skills/{skillId}', [EmployeeSkillController::class, 'upsert'])
@@ -201,6 +206,15 @@ Route::prefix('v1')->middleware(['throttle:api', 'auth.token.store'])->group(fun
 // auth rule. The general `api` limit applies, keyed on the IP (there is no bearer token).
 Route::get('v1/skills/export/csv', [EmployeeSkillController::class, 'export'])
     ->name('api.v1.employee-skills.export')->middleware(['throttle:api', 'auth.secret.key']);
+
+// The Data service's Perfect Day task generator, polling every minute with a shared
+// secret (X-Secret-Key), so no pizzasys rule. Plain JSON, no row caps.
+Route::get('v1/perfect-day/shifts', [PerfectDayFeedController::class, 'shifts'])
+    ->name('api.v1.perfect-day.shifts')->middleware(['throttle:service-secret', 'auth.secret.key']);
+Route::post('v1/perfect-day/absences/import', [PerfectDayFeedController::class, 'importAbsences'])
+    ->name('api.v1.perfect-day.absences.import')->middleware(['throttle:service-secret', 'auth.secret.key']);
+Route::get('v1/perfect-day/clock-outs', [PerfectDayFeedController::class, 'clockOuts'])
+    ->name('api.v1.perfect-day.clock-outs')->middleware(['throttle:service-secret', 'auth.secret.key']);
 
 /*
 | The report dataset contract, the same in every service. It lives at the API

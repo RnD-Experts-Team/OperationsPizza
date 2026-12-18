@@ -83,6 +83,7 @@ class ActualShiftService
         ?string $note = null,
         ?int $userId = null,
         ?\DateTimeInterface $calledOffAt = null,
+        ?int $importedDebriefId = null,
     ): ActualShift {
         $shift = $assignment->shift;
 
@@ -97,6 +98,7 @@ class ActualShiftService
             'review_state' => ActualShift::REVIEW_ABSENT,
             'absence_reason_id' => $absenceReasonId,
             'called_off_at' => $calledOffAt,
+            'imported_debrief_id' => $importedDebriefId,
             'note' => $note,
         ], $userId);
     }
@@ -374,6 +376,7 @@ class ActualShiftService
             'called_off_at' => array_key_exists('called_off_at', $data) && $data['called_off_at'] !== null
                 ? $data['called_off_at']
                 : $rollup->called_off_at,
+            'imported_debrief_id' => $data['imported_debrief_id'] ?? $rollup->imported_debrief_id,
             // A human has just stated this outright. Nothing to flag.
             'needs_attention' => false,
             'manager_note' => $data['note'] ?? $rollup->manager_note,

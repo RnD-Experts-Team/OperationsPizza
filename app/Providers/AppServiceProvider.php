@@ -105,6 +105,18 @@ class AppServiceProvider extends ServiceProvider
             Limit::perHour(20)->by('target:h:'.self::storeKey($request)),
         ]);
 
+        // Routes behind auth.secret.key instead of a bearer token (the Data service's
+        // Perfect Day feeds, polled every minute). Keyed on a hash of the secret, read
+        // the way CheckSecretKeyMiddleware reads it, plus the IP; the secret is never kept.
+        RateLimiter::for('service-secret', function (Request $request) {
+            $secret = (string) $request->header('X-Secret-Key', '');
+            if ($secret === '') {
+                $secret = (string) $request->input('X-Secret-Key', $request->input('x_secret_key', ''));
+            }
+
+            return [Limit::perMinute(120)->by('s:'.hash('sha256', $secret).'|'.$request->ip())];
+        });
+
         // Punches: every one is a call to TCP Manager+.
         RateLimiter::for('clocking', fn (Request $request) => [
             Limit::perMinute(30)->by(self::storeKey($request)),

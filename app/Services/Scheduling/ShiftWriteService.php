@@ -211,7 +211,7 @@ class ShiftWriteService
     /**
      * What a NEW assignment on an existing shift has to pass: the employee
      * belongs to the store, is free (no overlap, availability, time off), and is
-     * linked to Humanity. The same checks a shift create makes — used to cover a
+     * linked to Humanity. The same checks a shift create makes â€” used to cover a
      * called-off shift, which adds a person without writing the shift itself.
      *
      * @return array{0: Employee, 1: string} the employee and their Humanity id
