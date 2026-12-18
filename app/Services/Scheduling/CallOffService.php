@@ -203,6 +203,66 @@ class CallOffService
         return $cover;
     }
 
+    /**
+     * The assignment an old debrief was about: that employee's still-working
+     * assignment on a shift at this store on that store-local date, on a shift
+     * that is published now or was published before (so never a draft that
+     * Humanity has not had). First by start time if there are several.
+     */
+    public function assignmentForImport(Store $store, int $employeeId, string $date): ?ShiftAssignment
+    {
+        return ShiftAssignment::query()
+            ->with('shift')
+            ->join('shifts', 'shifts.id', '=', 'shift_assignments.shift_id')
+            ->where('shift_assignments.employee_id', $employeeId)
+            ->where('shift_assignments.status', ShiftAssignment::STATUS_ASSIGNED)
+            ->whereNull('shifts.deleted_at')
+            ->where('shifts.store_id', $store->id)
+            ->whereDate('shifts.shift_date', $date)
+            ->where(fn ($query) => $query
+                ->where('shifts.sync_status', '!=', Shift::SYNC_DRAFT)
+                ->orWhereNotNull('shifts.humanity_shift_id'))
+            ->orderBy('shifts.starts_at_utc')
+            ->orderBy('shift_assignments.id')
+            ->select('shift_assignments.*')
+            ->get()
+            // One that was already marked absent is not this debrief's to take.
+            ->first(fn (ShiftAssignment $assignment) => !ActualShift::query()
+                ->where('shift_assignment_id', $assignment->id)
+                ->where('review_state', ActualShift::REVIEW_ABSENT)
+                ->exists());
+    }
+
+    /**
+     * Record an old debrief as an absence on a past shift: exactly what a
+     * call-off records, but HISTORY. Nothing goes to Humanity and the shift's
+     * sync state is left alone, because the week is long over and employees
+     * are not looking at it.
+     *
+     * Null when the employee has punches for the shift (they worked it, so it
+     * is not an absence); the caller reports that as no match.
+     */
+    public function recordImported(
+        Store $store,
+        ShiftAssignment $assignment,
+        int $absenceReasonId,
+        ?string $note,
+        ?\DateTimeInterface $calledOffAt,
+        int $debriefId,
+    ): ?ActualShift {
+        try {
+            $this->assertNoPunches($assignment, $assignment->shift);
+        } catch (SchedulingException) {
+            return null;
+        }
+
+        return DB::transaction(function () use ($store, $assignment, $absenceReasonId, $note, $calledOffAt, $debriefId) {
+            $assignment->update(['status' => ShiftAssignment::STATUS_RELEASED]);
+
+            return $this->actuals->markAbsent($store, $assignment, $absenceReasonId, $note, null, $calledOffAt, $debriefId);
+        });
+    }
+
     /** One assignment as the grid draws it. */
     public function present(Store $store, ShiftAssignment $assignment): array
     {

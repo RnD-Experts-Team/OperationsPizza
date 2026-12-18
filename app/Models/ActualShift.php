@@ -61,7 +61,7 @@ class ActualShift extends Model
         'store_id', 'employee_id', 'shift_assignment_id', 'shift_date',
         'start_time', 'end_time', 'starts_at_utc', 'ends_at_utc',
         'duration_minutes', 'crosses_midnight', 'is_open', 'label', 'shift_type',
-        'time_variance', 'review_state', 'absence_reason_id', 'called_off_at',
+        'time_variance', 'review_state', 'absence_reason_id', 'called_off_at', 'imported_debrief_id',
         'needs_attention', 'grouping_pinned', 'manager_note', 'reviewed_by_user_id', 'reviewed_at',
     ];
 
@@ -128,7 +128,7 @@ class ActualShift extends Model
     }
 
     /**
-     * How long before the shift they told us, in minutes — DERIVED, never
+     * How long before the shift they told us, in minutes â€” DERIVED, never
      * stored. Negative when they told us after it had started; null for a no
      * call, no show.
      */

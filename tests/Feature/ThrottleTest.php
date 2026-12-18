@@ -325,10 +325,15 @@ class ThrottleTest extends TestCase
             ->sort()->values()->all();
 
         // The CSV export behind the shared secret has no bearer token, so it is on the general limit by IP.
-        $expected = array_diff(array_merge($named('auth.token.store'), $named('auth.secret.key')), $named('throttle:api-poll'));
+        // The Perfect Day feeds are polled by the Data service, so they have a limit of their own, keyed on the secret.
+        $expected = array_diff(
+            array_merge($named('auth.token.store'), array_diff($named('auth.secret.key'), $named('throttle:service-secret'))),
+            $named('throttle:api-poll')
+        );
         sort($expected);
 
-        $this->assertSame(['api.v1.employee-skills.export'], $named('auth.secret.key'));
+        $this->assertSame(['api.v1.employee-skills.export', 'api.v1.perfect-day.absences.import', 'api.v1.perfect-day.clock-outs', 'api.v1.perfect-day.shifts'], $named('auth.secret.key'));
+        $this->assertSame(['api.v1.perfect-day.absences.import', 'api.v1.perfect-day.clock-outs', 'api.v1.perfect-day.shifts'], $named('throttle:service-secret'));
         $this->assertSame(array_values($expected), $general);
     }
 }
