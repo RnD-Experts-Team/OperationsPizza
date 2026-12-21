@@ -91,6 +91,19 @@ class Employee extends Model
         return $query->whereHas('stores', fn (Builder $q) => $q->where('store_number', $storeNumber));
     }
 
+    /**
+     * Active AT this store, not just somewhere: `active` is true while any
+     * membership is, so someone terminated here but still hired at another
+     * store would otherwise stay on this store's roster.
+     */
+    public function scopeActiveAtStore(Builder $query, string $storeNumber): Builder
+    {
+        return $query->where('active', true)->whereHas(
+            'stores',
+            fn (Builder $q) => $q->where('store_number', $storeNumber)->where('active', true)
+        );
+    }
+
     public function scopeSchedulable(Builder $query): Builder
     {
         return $query->where('active', true);

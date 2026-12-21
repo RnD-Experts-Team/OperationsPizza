@@ -67,7 +67,12 @@ Schedule::command('humanity:sync-leave')
  | also maps a label the first time a shift needs it, so this mostly keeps
  | `humanity:map-position --list` honest and surfaces the gaps.
  */
-Schedule::command('humanity:sync-catalog')
+// --full on purpose: locations and positions are single un-paged calls, so a
+// full read costs the same 2 calls as the delta, and it does not depend on
+// a cursor that can step over a position (Assistant Manager and Crew Leader
+// were missing from a store until someone ran --full by hand). A full run
+// also retires positions Humanity no longer returns.
+Schedule::command('humanity:sync-catalog --full')
     ->hourlyAt(15)
     ->withoutOverlapping()
     ->skip(fn () => config('humanity.driver') !== 'http');
