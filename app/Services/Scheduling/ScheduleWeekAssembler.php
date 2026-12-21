@@ -139,8 +139,8 @@ class ScheduleWeekAssembler
         $query = Employee::query()
             ->with(['availabilityDays.times'])
             ->assignedToStore((string) $store->store_number)
-            ->where(function ($q) use ($scheduledEmployeeIds) {
-                $q->where('active', true);
+            ->where(function ($q) use ($store, $scheduledEmployeeIds) {
+                $q->activeAtStore((string) $store->store_number);
 
                 if ($scheduledEmployeeIds !== []) {
                     $q->orWhereIn('id', $scheduledEmployeeIds);

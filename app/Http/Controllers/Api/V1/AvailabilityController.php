@@ -35,8 +35,7 @@ class AvailabilityController extends Controller
 
         $employees = Employee::query()
             ->with('availabilityDays.times')
-            ->assignedToStore((string) $store->store_number)
-            ->schedulable()
+            ->activeAtStore((string) $store->store_number)
             ->get();
 
         return response()->json([

@@ -122,8 +122,7 @@ class ScheduleController extends Controller
         $store = $this->resolveStore($storeId);
 
         $employees = Employee::query()
-            ->assignedToStore((string) $store->store_number)
-            ->schedulable()
+            ->activeAtStore((string) $store->store_number)
             ->when($request->string('search')->isNotEmpty(), function ($query) use ($request) {
                 $search = $request->string('search')->toString();
 
