@@ -125,6 +125,28 @@ class EmployeeReplicationTest extends TestCase
         $this->assertSame('terminated', $employee->current_status);
     }
 
+    public function test_only_the_latest_store_assignment_is_active(): void
+    {
+        // Hiring keeps every past assignment and never ends them: a transfer
+        // just adds a newer row. Older rows still say "hired".
+        app(EmployeeCreatedHandler::class)->handle($this->createdEvent([
+            'stores' => [
+                ['id' => 3, 'effective_date' => '2026-06-02', 'store' => ['store_number' => '03795-00011']],
+                ['id' => 2, 'effective_date' => '2026-11-25', 'store' => ['store_number' => '03795-00014']],
+                ['id' => 1, 'effective_date' => '2024-02-27', 'store' => ['store_number' => '03795-00017']],
+            ],
+            'status_histories' => [
+                ['id' => 9, 'status' => 'hired', 'effective_date' => '2024-02-27', 'store' => ['store_number' => '03795-00017']],
+            ],
+        ]));
+
+        $active = Employee::find(501)->stores()->where('active', true)->pluck('store_number')->all();
+
+        $this->assertSame(['03795-00014'], $active);
+        $this->assertCount(3, Employee::find(501)->stores);
+        $this->assertTrue(Employee::find(501)->active);
+    }
+
     public function test_it_lifts_the_humanity_id_out_of_external_ids(): void
     {
         app(EmployeeCreatedHandler::class)->handle($this->createdEvent([
@@ -463,10 +485,16 @@ class EmployeeReplicationTest extends TestCase
         $this->assertTrue($employee->active);
         $this->assertCount(2, $employee->stores);
 
+        // Both keep their status, but only the newer assignment is where the
+        // employee works now.
         foreach ($employee->stores as $membership) {
             $this->assertSame('hired', $membership->status);
-            $this->assertTrue($membership->active);
         }
+
+        $this->assertSame(
+            ['03759-00002'],
+            $employee->stores->where('active', true)->pluck('store_number')->all()
+        );
     }
 
     public function test_a_stores_only_delta_that_removes_a_store_drops_that_membership(): void
