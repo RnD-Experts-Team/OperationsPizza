@@ -175,7 +175,7 @@ php artisan schedule:work
 |---|---|
 | `nats:consume` | Long-running JetStream consumer (auth + hiring events). |
 | `outbox:publish-pending` | Sweeper for the transactional outbox. Scheduled every 5 min. |
-| `humanity:sync-catalog` | Pulls Humanity locations + positions into the mapping tables. `--auto-map` matches stores by name. Scheduled hourly (delta, 2 calls). |
+| `humanity:sync-catalog` | Pulls Humanity locations + positions into the mapping tables. `--auto-map` matches stores by name. Scheduled hourly with `--full` (2 calls: both lists are un-paged, so full costs the same as a delta). |
 | `humanity:map-location` | Binds a store to a Humanity location. **Required** — store numbers never match Humanity's location names, so nothing is inferred at runtime. `--list` shows both sides. |
 | `humanity:map-position` | Maps a position to a Humanity position for a store. `--auto-map` (scheduled hourly, local only) maps every roster label it can match by name, preferring the position named for the store; a label with a variant suffix (`TCP_POSITION_VARIANT_SUFFIXES`, same variable as HiringPizza, default `AT,Management Trainee`) falls back to its base ("Crew Member - AT" -> "Crew Member"). The shift writer also maps a label the first time it needs one. Without a match and without a `--default` row, the shift create fails `POSITION_NOT_MAPPED`. |
 | `humanity:reconcile` | Reconciles our shift mirror against Humanity. **Always `--dry-run` first and read the per-shift diff it prints.** Non-dry-run asks for confirmation (`--force` for cron). |

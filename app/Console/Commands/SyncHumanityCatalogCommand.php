@@ -54,9 +54,36 @@ class SyncHumanityCatalogCommand extends Command
             );
         }
 
+        if ($since === null) {
+            $this->retireMissingPositions($positions);
+        }
+
         $this->reportUnmapped();
 
         return self::SUCCESS;
+    }
+
+    /**
+     * A full read is the whole catalog, and it does not ask for deleted rows
+     * (include_deleted only works with updated_at), so a position Humanity has
+     * since deleted is simply absent. Without this it would stay active here
+     * and keep matching labels. An empty list is never trusted as "everything
+     * was deleted".
+     */
+    private function retireMissingPositions(array $positions): void
+    {
+        if ($positions === []) {
+            return;
+        }
+
+        $retired = HumanityPosition::query()
+            ->where('is_active', true)
+            ->whereNotIn('humanity_position_id', array_column($positions, 'id'))
+            ->update(['is_active' => false, 'deleted_remotely_at' => now()]);
+
+        if ($retired > 0) {
+            $this->warn("  Retired {$retired} position(s) Humanity no longer returns.");
+        }
     }
 
     private function upsertLocation(array $location): void

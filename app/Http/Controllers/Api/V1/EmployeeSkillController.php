@@ -97,7 +97,7 @@ class EmployeeSkillController extends Controller
             ->schedulable()
             ->when($storeNumbers !== [], fn ($query) => $query->whereHas(
                 'stores',
-                fn ($q) => $q->whereIn('store_number', $storeNumbers)
+                fn ($q) => $q->whereIn('store_number', $storeNumbers)->where('active', true)
             ))
             ->with(['skills', 'stores'])
             ->orderBy('first_name')
