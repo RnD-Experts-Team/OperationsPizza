@@ -345,6 +345,7 @@ trait ReplicatesEmployees
     protected function buildMembershipRows(array $stores, array $statusHistories): array
     {
         $overallStatus = $this->latestStatus($statusHistories);
+        $current = $this->currentStoreNumber($stores);
 
         $rows = [];
 
@@ -370,7 +371,8 @@ trait ReplicatesEmployees
             $rows[$storeNumber] = [
                 'store_number' => $storeNumber,
                 'status' => $status,
-                'active' => $status !== null && in_array($status, Employee::ACTIVE_STATUSES, true),
+                'active' => $storeNumber === $current
+                    && $status !== null && in_array($status, Employee::ACTIVE_STATUSES, true),
                 'effective_date' => $this->stringOrNull(data_get($store, 'effective_date')),
             ];
         }
@@ -405,6 +407,7 @@ trait ReplicatesEmployees
         $existing = EmployeeStore::query()
             ->where('employee_id', $employeeId)
             ->pluck('status', 'store_number');
+        $current = $this->currentStoreNumber($stores);
 
         $rows = [];
 
@@ -425,12 +428,52 @@ trait ReplicatesEmployees
             $rows[$storeNumber] = [
                 'store_number' => $storeNumber,
                 'status' => $status,
-                'active' => $status !== null && in_array($status, Employee::ACTIVE_STATUSES, true),
+                'active' => $storeNumber === $current
+                    && $status !== null && in_array($status, Employee::ACTIVE_STATUSES, true),
                 'effective_date' => $this->stringOrNull(data_get($store, 'effective_date')),
             ];
         }
 
         return array_values($rows);
+    }
+
+    /**
+     * The one store the employee works at now: HiringPizza's own rule
+     * (Employee::latestStore) — latest effective_date, then latest assignment
+     * id, then the later row when the wire carries no id.
+     *
+     * HiringPizza keeps every past assignment as history, and a transfer just
+     * adds a newer row; the old ones are never ended. So "hired" on an older
+     * row says nothing about the employee being there today, and only the
+     * current store's membership may be active.
+     */
+    protected function currentStoreNumber(array $stores): ?string
+    {
+        $current = null;
+        $currentKey = null;
+
+        foreach ($stores as $store) {
+            if (!is_array($store)) {
+                continue;
+            }
+
+            $storeNumber = $this->stringOrNull(data_get($store, 'store.store_number'))
+                ?? $this->stringOrNull(data_get($store, 'store_number'));
+
+            if ($storeNumber === null) {
+                continue;
+            }
+
+            $date = $this->stringOrNull(data_get($store, 'effective_date'));
+            $key = [$date === null ? 0 : (strtotime($date) ?: 0), $this->asInt(data_get($store, 'id'))];
+
+            if ($currentKey === null || $key >= $currentKey) {
+                $currentKey = $key;
+                $current = $storeNumber;
+            }
+        }
+
+        return $current;
     }
 
     protected function replaceMemberships(int $employeeId, array $memberships): void
