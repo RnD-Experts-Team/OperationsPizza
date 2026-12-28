@@ -59,6 +59,9 @@ class FakeTcpClient implements TcpClientInterface
      */
     public int $roundPunchesToMinutes = 0;
 
+    /** Same omission on POST /worksegments, for a test that wants it. */
+    public bool $omitIdOnCreate = false;
+
     private int $nextSegmentId = 5000;
 
     private array $failures = [];
@@ -323,10 +326,31 @@ class FakeTcpClient implements TcpClientInterface
 
         $this->calls[] = ['op' => 'createWorkSegment', 'args' => $payload->toPayload()];
 
+        $this->refuseOverlap('create', $payload);
+
         $segment = $this->segmentFrom((string) $this->nextSegmentId++, $payload);
         $this->segments[$segment->id] = $segment;
 
-        return $segment;
+        return $this->omitIdOnCreate ? $this->withoutId($segment) : $segment;
+    }
+
+    /** One person cannot be paid twice for the same hours: TCP refuses it, in these words. */
+    private function refuseOverlap(string $verb, TcpWorkSegmentPayload $payload, ?string $exceptId = null): void
+    {
+        $body = $payload->toPayload();
+
+        foreach ($this->segments as $segment) {
+            if ($segment->id !== $exceptId
+                && $segment->employeeId === $payload->employeeId
+                && $segment->timeIn < $body['timeOut']
+                && ($segment->timeOut === null || $segment->timeOut > $body['timeIn'])
+            ) {
+                throw new TcpException(
+                    "TCP {$verb} work segment failed: This work segment would conflict with an existing segment on {$segment->timeIn}",
+                    400
+                );
+            }
+        }
     }
 
     public function updateWorkSegment(string $id, TcpWorkSegmentPayload $payload): TcpWorkSegment
@@ -341,6 +365,8 @@ class FakeTcpClient implements TcpClientInterface
         if (!isset($this->segments[$id])) {
             throw new TcpException("Work segment {$id} not found.", 404);
         }
+
+        $this->refuseOverlap('update', $payload, $id);
 
         // A PUT is a whole-model replace, so the stored segment is rebuilt from
         // the payload rather than merged into — matching what TCP does.
