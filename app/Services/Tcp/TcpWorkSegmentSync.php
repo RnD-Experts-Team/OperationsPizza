@@ -3,7 +3,9 @@
 namespace App\Services\Tcp;
 
 use App\Models\Employee;
+use App\Models\EmployeeStore;
 use App\Models\Store;
+use App\Models\TcpJobCode;
 use App\Models\TcpWorkSegment as WorkSegmentRow;
 use App\Services\Scheduling\ActualShiftRollup;
 use App\Services\Scheduling\StoreTimezoneResolver;
@@ -89,6 +91,7 @@ class TcpWorkSegmentSync
         $employees = Employee::query()
             ->whereNotNull('tcp_employee_id')
             ->assignedToStore((string) $store->store_number)
+            ->with('stores')
             ->get();
 
         $stats = [
@@ -175,7 +178,7 @@ class TcpWorkSegmentSync
         // looked up, which is a different thing from TCP not having them.
         $stats['queried_employee_ids'] = $employees->pluck('id')->map(fn ($id) => (int) $id)->all();
 
-        /** @var array<int, array{employee: Employee, anchors: array<string, CarbonImmutable>}> $touched */
+        /** @var array<string, array{store: Store, employee: Employee, anchor: CarbonImmutable}> $touched */
         $touched = [];
 
         foreach ($segments as $segment) {
@@ -194,25 +197,13 @@ class TcpWorkSegmentSync
                 continue;
             }
 
-            $outcome = $this->upsert($store, $employee, $segment, $timezone, WorkSegmentRow::ORIGIN_DISCOVERED, $dryRun);
-            $stats[$outcome]++;
+            $stats[$this->file($store, $employee, $segment, $touched, $dryRun)]++;
             $stats['seen_segment_ids'][] = $segment->id;
-
-            if ($outcome !== 'skipped' && !$dryRun) {
-                $anchor = CarbonImmutable::parse($segment->timeIn, $timezone)->utc();
-
-                $touched[$employee->id]['employee'] = $employee;
-                $touched[$employee->id]['anchors'][$anchor->toDateString()] = $anchor;
-            }
         }
 
         // Grouping happens after every segment has landed, so a shift is rolled
         // up from its complete set rather than re-derived once per punch.
-        foreach ($touched as $entry) {
-            foreach ($entry['anchors'] as $anchor) {
-                $stats['rollups'] += $this->rollup->rebuild($store, $entry['employee'], $anchor)['rollups'];
-            }
-        }
+        $stats['rollups'] = $this->rebuildTouched($touched);
 
         // Only advance the cursor after a clean pass, and back-date it by the
         // overlap so an edit landing mid-run is not missed forever. A dry run
@@ -224,6 +215,122 @@ class TcpWorkSegmentSync
         Log::info('TCP work segment sync finished', ['store_number' => $store->store_number] + $stats);
 
         return $stats;
+    }
+
+    /**
+     * Mirror segments just read from TCP for one employee, and roll them up.
+     *
+     * For when TCP refuses a write because of punches we did not know about:
+     * this is what puts them in front of the manager.
+     *
+     * @param  array<int, TcpWorkSegment>  $segments
+     */
+    public function mirror(Store $store, Employee $employee, array $segments): void
+    {
+        $touched = [];
+
+        foreach ($segments as $segment) {
+            $this->file($store, $employee, $segment, $touched);
+        }
+
+        $this->rebuildTouched($touched);
+    }
+
+    /**
+     * Mirror one segment under the store it was worked at, noting which
+     * roll-ups that disturbs.
+     *
+     * The syncing store is only the fallback. An employee is synced by every
+     * store they have ever belonged to, so filing under whichever store asked
+     * let the last one in the loop take a transferred employee's punches, and
+     * the store they really worked at could not see them.
+     *
+     * @param  array<string, array{store: Store, employee: Employee, anchor: CarbonImmutable}>  $touched
+     * @return 'imported'|'updated'|'skipped'
+     */
+    private function file(Store $store, Employee $employee, TcpWorkSegment $segment, array &$touched, bool $dryRun = false): string
+    {
+        $existing = WorkSegmentRow::query()->withTrashed()->where('tcp_work_segment_id', $segment->id)->first();
+        $owner = $this->storeFor($employee, $segment, $existing) ?? $store;
+        $timezone = $this->timezones->for($owner);
+
+        $outcome = $this->upsert($owner, $employee, $segment, $timezone, WorkSegmentRow::ORIGIN_DISCOVERED, $dryRun);
+
+        if ($outcome === 'skipped' || $dryRun) {
+            return $outcome;
+        }
+
+        $anchor = CarbonImmutable::parse($segment->timeIn, $timezone)->utc();
+        $stores = [$owner];
+
+        // It moved: the store it left has a roll-up to settle too.
+        if ($existing !== null && (int) $existing->store_id !== (int) $owner->id && $existing->store !== null) {
+            $stores[] = $existing->store;
+        }
+
+        foreach ($stores as $affected) {
+            $touched["{$employee->id}|{$affected->id}|{$anchor->toDateString()}"] = [
+                'store' => $affected,
+                'employee' => $employee,
+                'anchor' => $anchor,
+            ];
+        }
+
+        return $outcome;
+    }
+
+    /** @param  array<string, array{store: Store, employee: Employee, anchor: CarbonImmutable}>  $touched */
+    private function rebuildTouched(array $touched): int
+    {
+        $rollups = 0;
+
+        foreach ($touched as $entry) {
+            $rollups += $this->rollup->rebuild($entry['store'], $entry['employee'], $entry['anchor'])['rollups'];
+        }
+
+        return $rollups;
+    }
+
+    /**
+     * The store a segment was worked at, or null when nothing says.
+     *
+     *   1. its job code, which is per store in TCP;
+     *   2. for a company-wide code, the store we recorded it at ourselves;
+     *   3. otherwise the store the employee belonged to on that date.
+     *
+     * Only ever a store the employee has a membership at: filed anywhere else
+     * it would appear on nobody's schedule.
+     */
+    private function storeFor(Employee $employee, TcpWorkSegment $segment, ?WorkSegmentRow $existing): ?Store
+    {
+        $memberships = $employee->stores;
+
+        $codeStore = $segment->jobCodeId === null
+            ? null
+            : TcpJobCode::query()->where('tcp_job_code_id', $segment->jobCodeId)->value('store_number');
+
+        if ($codeStore !== null && $memberships->contains('store_number', $codeStore)) {
+            return Store::query()->where('store_number', $codeStore)->first();
+        }
+
+        if ($existing !== null && $existing->origin !== WorkSegmentRow::ORIGIN_DISCOVERED) {
+            return $existing->store;
+        }
+
+        if ($segment->timeIn === null) {
+            return null;
+        }
+
+        $day = substr($segment->timeIn, 0, 10);
+
+        $membership = $memberships
+            ->filter(fn (EmployeeStore $m) => $m->effective_date === null || $m->effective_date->toDateString() <= $day)
+            ->sortBy(fn (EmployeeStore $m) => [$m->effective_date?->toDateString() ?? '', $m->active ? 1 : 0])
+            ->last() ?? $memberships->firstWhere('active', true);
+
+        return $membership === null
+            ? null
+            : Store::query()->where('store_number', $membership->store_number)->first();
     }
 
     /**

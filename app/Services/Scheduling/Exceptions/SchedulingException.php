@@ -62,6 +62,16 @@ class SchedulingException extends RuntimeException
         );
     }
 
+    /**
+     * TCP already holds a punch over these hours.
+     *
+     * @param  array<int, array<string, mixed>>  $punches  the punches in the way
+     */
+    public static function workedTimeConflict(string $message, array $punches): self
+    {
+        return new self($message, 'WORKED_TIME_CONFLICT', 409, ['punches' => $punches]);
+    }
+
     public static function unavailable(array $rules): self
     {
         return new self(

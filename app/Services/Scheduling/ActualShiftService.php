@@ -188,7 +188,11 @@ class ActualShiftService
 
         // TCP first, outside any transaction. Anything that fails here throws,
         // so no local row is left claiming hours TCP does not have.
-        $written = $this->pushToTcp($store, $employee, $data, $time, $existing);
+        try {
+            $written = $this->pushToTcp($store, $employee, $data, $time, $existing);
+        } catch (TcpException $e) {
+            $written = $this->resolveConflict($e, $store, $employee, $time, $existing);
+        }
 
         foreach ($written as $dto) {
             $this->segments->syncOne(
@@ -264,7 +268,7 @@ class ActualShiftService
         $note = $data['note'] ?? null;
 
         if ($segments->isEmpty()) {
-            return [$this->tcp->createWorkSegment(new TcpWorkSegmentPayload(
+            return [$this->createSegment(new TcpWorkSegmentPayload(
                 employeeId: $tcpEmployeeId,
                 jobCodeId: $jobCodeId,
                 timeIn: $time->startsLocal,
@@ -328,8 +332,151 @@ class ActualShiftService
 
             $row->delete();
 
-            return $this->tcp->createWorkSegment($payload);
+            return $this->createSegment($payload);
         }
+    }
+
+    /**
+     * Create a segment and come back with its id.
+     *
+     * TCP's punch response is known to leave the id out, and a segment without
+     * one is never mirrored: the entry would hold no punch, so editing it would
+     * create a second one and deleting it would leave the hours in TCP.
+     */
+    private function createSegment(TcpWorkSegmentPayload $payload): TcpWorkSegment
+    {
+        $created = $this->tcp->createWorkSegment($payload);
+
+        if ($created->id !== '') {
+            return $created;
+        }
+
+        try {
+            $found = collect($this->overlapping($payload->employeeId, $payload->timeIn, $payload->timeOut))
+                // Nearest, not equal: TCP may store it under rounded times.
+                ->sortBy(fn (TcpWorkSegment $s) => abs(
+                    CarbonImmutable::parse($s->timeIn, $payload->timeIn->getTimezone())->getTimestamp()
+                        - $payload->timeIn->getTimestamp()
+                ))
+                ->first();
+        } catch (TcpException $e) {
+            // The hours are already in TCP; the next sync brings the segment in.
+            $found = null;
+        }
+
+        if ($found === null) {
+            Log::error('Could not match a created TCP work segment to its id', [
+                'employee_id' => $payload->employeeId,
+                'time_in' => $payload->timeIn->toDateTimeString(),
+            ]);
+        }
+
+        return $found ?? $created;
+    }
+
+    /**
+     * TCP refused the hours because it already holds a punch over them.
+     *
+     * That means a punch we had not mirrored (or had filed elsewhere), so bring
+     * it in and name it. It is never overwritten: it is what the employee
+     * really clocked, and the manager decides. The one exception is a punch
+     * with exactly the hours being saved, which is this entry already recorded.
+     *
+     * @return array<int, TcpWorkSegment>
+     */
+    private function resolveConflict(
+        TcpException $e,
+        Store $store,
+        Employee $employee,
+        ResolvedShiftTime $time,
+        ?ActualShift $existing,
+    ): array {
+        if (!str_contains(strtolower($e->getMessage()), 'conflict with an existing segment')) {
+            throw $e;
+        }
+
+        $own = $existing?->segments()->pluck('tcp_work_segment_id')->all() ?? [];
+
+        try {
+            $inTheWay = array_values(array_filter(
+                $this->overlapping((string) $employee->tcp_employee_id, $time->startsLocal, $time->endsLocal),
+                fn (TcpWorkSegment $s) => $s->id !== '' && !in_array($s->id, $own, true)
+            ));
+        } catch (TcpException) {
+            throw $e;
+        }
+
+        if ($inTheWay === []) {
+            throw $e;
+        }
+
+        $elsewhere = WorkSegmentRow::query()
+            ->whereIn('tcp_work_segment_id', array_map(fn (TcpWorkSegment $s) => $s->id, $inTheWay))
+            ->where('store_id', '!=', $store->id)
+            ->exists();
+
+        if ($own === []
+            && !$elsewhere
+            && count($inTheWay) === 1
+            && $inTheWay[0]->timeOut !== null
+            && CarbonImmutable::parse($inTheWay[0]->timeIn, $time->startsLocal->getTimezone())->equalTo($time->startsLocal)
+            && CarbonImmutable::parse($inTheWay[0]->timeOut, $time->endsLocal->getTimezone())->equalTo($time->endsLocal)
+        ) {
+            return $inTheWay;
+        }
+
+        $this->segments->mirror($store, $employee, $inTheWay);
+
+        $rows = WorkSegmentRow::query()
+            ->with('store')
+            ->whereIn('tcp_work_segment_id', array_map(fn (TcpWorkSegment $s) => $s->id, $inTheWay))
+            ->orderBy('starts_at_utc')
+            ->get();
+
+        if ($rows->isEmpty()) {
+            throw $e;
+        }
+
+        $name = trim("{$employee->first_name} {$employee->last_name}");
+        $spans = $rows->map(fn (WorkSegmentRow $row) => $row->time_in->format('g:i A')
+            . ($row->isOpen() ? ' (still on the clock)' : ' to ' . $row->time_out->format('g:i A'))
+            . ((int) $row->store_id === (int) $store->id ? '' : " at store {$row->store?->store_number}"));
+
+        throw Exceptions\SchedulingException::workedTimeConflict(
+            "{$name} already has a punch over these hours: {$spans->implode(', ')}. Nothing was saved.",
+            $rows->map(fn (WorkSegmentRow $row) => [
+                // Null when it is another store's shift: not this one's to open.
+                'actual_shift_id' => (int) $row->store_id === (int) $store->id && $row->actual_shift_id !== null
+                    ? (string) $row->actual_shift_id
+                    : null,
+                'shift_date' => $row->time_in->toDateString(),
+                'start_time' => $row->time_in->format('H:i'),
+                'end_time' => $row->time_out?->format('H:i'),
+                'store_number' => $row->store?->store_number,
+            ])->all()
+        );
+    }
+
+    /**
+     * What TCP holds for one person over a span, read live.
+     *
+     * Segments are listed by when they START, so the read reaches back a whole
+     * shift to catch one already running.
+     *
+     * @return array<int, TcpWorkSegment>
+     */
+    private function overlapping(string $tcpEmployeeId, CarbonImmutable $from, CarbonImmutable $to): array
+    {
+        $timezone = $from->getTimezone();
+        $reach = $from->subHours((int) config('tcp.rollup.max_shift_hours', 16) + 1);
+
+        return array_values(array_filter(
+            $this->tcp->listWorkSegments($reach, $to, [$tcpEmployeeId]),
+            fn (TcpWorkSegment $s) => $s->employeeId === $tcpEmployeeId
+                && $s->timeIn !== null
+                && CarbonImmutable::parse($s->timeIn, $timezone)->lessThan($to)
+                && ($s->timeOut === null || CarbonImmutable::parse($s->timeOut, $timezone)->greaterThan($from))
+        ));
     }
 
     /**
