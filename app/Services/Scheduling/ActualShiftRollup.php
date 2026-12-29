@@ -98,6 +98,10 @@ class ActualShiftRollup
             $group = $segments->where('actual_shift_id', $rollupId)->values();
 
             if ($group->isNotEmpty() && ($rollup = ActualShift::find($rollupId)) !== null) {
+                if ($this->belongsHere($rollup, $store)) {
+                    $rollup->store_id = $store->id;
+                }
+
                 $this->apply($rollup, $group, $timezone);
                 $rebuilt++;
             }
@@ -275,9 +279,9 @@ class ActualShiftRollup
      */
     private function materialise(Store $store, Employee $employee, Collection $group, string $timezone): void
     {
-        $assignment = $this->matchPlannedAssignment($employee, $group);
+        $assignment = $this->matchPlannedAssignment($store, $employee, $group);
 
-        $rollup = $this->existingFor($group, $assignment)
+        $rollup = $this->existingFor($store, $group, $assignment)
             ?? new ActualShift([
                 'store_id' => $store->id,
                 'employee_id' => $employee->id,
@@ -461,9 +465,12 @@ class ActualShiftRollup
      * which is the entire point of comparing planned against actual. An open
      * group is measured to now, so an in-progress shift still finds its plan.
      *
+     * This store's plans only. Linked to another store's plan, the shift shows
+     * on neither schedule as what it is.
+     *
      * @param  Collection<int, TcpWorkSegment>  $group
      */
-    private function matchPlannedAssignment(Employee $employee, Collection $group): ?ShiftAssignment
+    private function matchPlannedAssignment(Store $store, Employee $employee, Collection $group): ?ShiftAssignment
     {
         $startsUtc = CarbonImmutable::parse($group->first()->starts_at_utc);
 
@@ -479,7 +486,7 @@ class ActualShiftRollup
         return ShiftAssignment::query()
             ->with('shift')
             ->where('employee_id', $employee->id)
-            ->whereHas('shift', fn ($query) => $query->overlapping($startsUtc, $endsUtc))
+            ->whereHas('shift', fn ($query) => $query->where('store_id', $store->id)->overlapping($startsUtc, $endsUtc))
             ->get()
             // Nearest start wins when a split shift produces two candidates.
             ->sortBy(fn (ShiftAssignment $a) => abs(
@@ -493,11 +500,14 @@ class ActualShiftRollup
      *
      * @param  Collection<int, TcpWorkSegment>  $group
      */
-    private function existingFor(Collection $group, ?ShiftAssignment $assignment): ?ActualShift
+    private function existingFor(Store $store, Collection $group, ?ShiftAssignment $assignment): ?ActualShift
     {
         $existingId = $group->pluck('actual_shift_id')->filter()->first();
 
-        if ($existingId !== null && ($found = ActualShift::find($existingId)) !== null) {
+        if ($existingId !== null
+            && ($found = ActualShift::find($existingId)) !== null
+            && $this->belongsHere($found, $store)
+        ) {
             return $found;
         }
 
@@ -506,6 +516,16 @@ class ActualShiftRollup
         }
 
         return null;
+    }
+
+    /**
+     * Whether a roll-up is this store's to use. One filed under another store
+     * comes along only when all of its punches did.
+     */
+    private function belongsHere(ActualShift $rollup, Store $store): bool
+    {
+        return (int) $rollup->store_id === (int) $store->id
+            || !$rollup->segments()->where('store_id', '!=', $store->id)->exists();
     }
 
     /** Whether this roll-up may take the assignment, or somebody else holds it. */
