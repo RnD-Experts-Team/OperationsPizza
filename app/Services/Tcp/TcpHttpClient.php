@@ -112,7 +112,7 @@ class TcpHttpClient implements TcpClientInterface
             // why its reconciler must re-read a whole rolling window; here we
             // can ask only for what changed and spend a fraction of the quota.
             if ($updatedSince !== null) {
-                $query['updatedOnStart'] = $this->dateTime($updatedSince);
+                $query['updatedOnStart'] = $this->instant($updatedSince);
             }
 
             $rows = $this->request('get', 'worksegments', $query, 'list work segments');
@@ -134,7 +134,7 @@ class TcpHttpClient implements TcpClientInterface
         $query = ['perPage' => (int) config('tcp.max_per_page', 1000)];
 
         if ($since !== null) {
-            $query['sinceLastDateTime'] = $this->dateTime($since);
+            $query['sinceLastDateTime'] = $this->instant($since);
         }
 
         $rows = $this->request('get', 'calculationchanges', $query, 'list calculation changes');
@@ -531,6 +531,20 @@ class TcpHttpClient implements TcpClientInterface
     private function dateTime(DateTimeInterface $value): string
     {
         return CarbonImmutable::instance($value)->format('Y-m-d\TH:i:s');
+    }
+
+    /**
+     * A moment ("changed since"), as opposed to a store's wall-clock time.
+     *
+     * The app runs in UTC, so sending one as it stands asked TCP for changes
+     * from hours in the future: every sync came back "nothing changed" and only
+     * the nightly pass brought punches in.
+     */
+    private function instant(DateTimeInterface $value): string
+    {
+        return $this->dateTime(
+            CarbonImmutable::instance($value)->setTimezone((string) config('operations.default_timezone'))
+        );
     }
 
     private function str(mixed $value): ?string
