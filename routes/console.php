@@ -99,7 +99,8 @@ Schedule::command('tcp:sync-catalog')
 //   the interactive reserve. Getting there took two fixes — dropping the
 //   per-run ping, and bucketing the calculationchanges cache key so all 38
 //   stores in a run share ONE feed call instead of one per cursor-minute.
-//   Segment fetches sit on top and are driven by real punch volume.
+//   Segment fetches sit on top, also shared by every store in the run: one
+//   call per 20 people whose time card changed.
 //
 // Before shortening this further, run `php artisan tcp:quota` against
 // production and look at what is actually being spent — the variable part
@@ -134,10 +135,12 @@ Schedule::command('clock:notify-not-clocked-out')
  | no local link is invisible to it by construction.
  |
  | Cost: roughly 76-150 calls, plus one per store for the roster — comfortably
- | inside the ~2250/day left after the interactive reserve. Run at 03:00, after
- | the worst of the overnight close and before anyone opens.
+ | inside the ~2250/day left after the interactive reserve. Run at 03:00 in the
+ | stores' time, not the app's UTC (which is 10 PM, mid-shift): after the
+ | overnight close and before anyone opens.
  */
 Schedule::command('tcp:reconcile-worksegments')
     ->dailyAt('03:00')
+    ->timezone(config('operations.default_timezone'))
     ->withoutOverlapping()
     ->skip(fn () => config('tcp.driver') !== 'http');
