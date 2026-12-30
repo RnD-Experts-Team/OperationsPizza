@@ -46,6 +46,9 @@ class TcpWorkSegmentSync
     /** The change feed is account-wide, so it is cached across stores. */
     private const CHANGES_KEY = 'tcp:calculationchanges';
 
+    /** So are the segments of everyone it names. */
+    private const CHANGED_SEGMENTS_KEY = 'tcp:changedsegments';
+
     public function __construct(
         private readonly TcpClientInterface $tcp,
         private readonly StoreTimezoneResolver $timezones,
@@ -66,6 +69,10 @@ class TcpWorkSegmentSync
     public function sync(Store $store, ?CarbonImmutable $from = null, ?CarbonImmutable $to = null, bool $full = false, bool $dryRun = false): array
     {
         $timezone = $this->timezones->for($store);
+
+        // A caller's own window cannot use the read every store shares.
+        $shared = false;
+        $defaultWindow = $from === null && $to === null;
 
         // The delta cursor is what keeps this affordable. Overlap covers late
         // edits and approvals that change a segment without moving its date.
@@ -137,6 +144,8 @@ class TcpWorkSegmentSync
                     return $stats;
                 }
 
+                $shared = $defaultWindow;
+
                 // Narrow to just the affected people — usually a handful rather
                 // than the whole roster, so one chunk instead of several.
                 $employees = $employees->filter(
@@ -148,7 +157,8 @@ class TcpWorkSegmentSync
         // Budget check before starting: employeeIds chunk at 20 (TCP's
         // documented maximum), so this is roughly ceil(n/20) calls plus paging.
         // Better to skip a run than to stop halfway and leave a partial picture.
-        $estimated = (int) ceil($employees->count() / (int) config('tcp.max_ids_per_request', 20)) + 1;
+        $asked = $shared ? count($changed) : $employees->count();
+        $estimated = (int) ceil($asked / (int) config('tcp.max_ids_per_request', 20)) + 1;
 
         if (!$this->limiter->canAfford($estimated)) {
             Log::warning('TCP work segment sync skipped: daily quota too low', [
@@ -170,7 +180,12 @@ class TcpWorkSegmentSync
         // array as int 501, and TCP ids are opaque strings everywhere else.
         $tcpIds = $employees->map(fn (Employee $e) => (string) $e->tcp_employee_id)->values()->all();
 
-        $segments = $this->tcp->listWorkSegments($from, $to, $tcpIds, $updatedSince);
+        $segments = $shared
+            ? array_values(array_filter(
+                $this->changedSegments($updatedSince, $changed),
+                fn (TcpWorkSegment $s) => $byTcpId->has($s->employeeId)
+            ))
+            : $this->tcp->listWorkSegments($from, $to, $tcpIds, $updatedSince);
 
         $stats['segments'] = count($segments);
         // Whose segments this pass actually asked TCP about. A sweep may only
@@ -473,13 +488,7 @@ class TcpWorkSegmentSync
             return null;
         }
 
-        // Floor to a bucket so every store in a run shares one key — and one
-        // call. Each store's cursor sits on a slightly different minute, which
-        // otherwise split the account-wide feed into a call per minute spanned.
-        // Rounding down widens the window, so the answer is a superset of who
-        // changed; the caller intersects it with the store's own roster anyway.
-        $bucketMinutes = max(1, (int) config('tcp.timeclock.changes_bucket_minutes', 5));
-        $bucket = $since->subMinutes($since->minute % $bucketMinutes)->startOfMinute();
+        $bucket = $this->bucket($since);
 
         $cacheKey = self::CHANGES_KEY . ':' . $bucket->format('YmdHi');
 
@@ -494,6 +503,53 @@ class TcpWorkSegmentSync
         }
 
         return array_map('strval', $result['employee_ids'] ?? []);
+    }
+
+    /**
+     * Floor to a bucket so every store in a run shares one key — and one call.
+     *
+     * Each store's cursor sits on a slightly different minute, which otherwise
+     * split the account-wide feed into a call per minute spanned. Rounding down
+     * widens the window, so the answer is a superset of who changed; the caller
+     * intersects it with the store's own roster anyway.
+     */
+    private function bucket(CarbonImmutable $since): CarbonImmutable
+    {
+        $minutes = max(1, (int) config('tcp.timeclock.changes_bucket_minutes', 5));
+
+        return $since->subMinutes($since->minute % $minutes)->startOfMinute();
+    }
+
+    /**
+     * The changed segments of everyone the feed named, read once for all stores.
+     *
+     * Read per store, a busy round costs a call for every store with one punch:
+     * some 38 a round against a daily quota that affords about 15.
+     *
+     * @param  array<int, string>  $changed
+     * @return array<int, TcpWorkSegment>
+     */
+    private function changedSegments(CarbonImmutable $since, array $changed): array
+    {
+        $bucket = $this->bucket($since);
+        $today = CarbonImmutable::now((string) config('operations.default_timezone'));
+
+        $rows = Cache::remember(
+            self::CHANGED_SEGMENTS_KEY . ':' . $bucket->format('YmdHi'),
+            (int) config('tcp.timeclock.changes_cache_seconds', 240),
+            fn () => array_map(
+                // `raw` is the vendor's whole row again, and nothing reads it here.
+                fn (TcpWorkSegment $s) => ['raw' => []] + $s->toArray(),
+                $this->tcp->listWorkSegments(
+                    $today->subDays((int) config('tcp.timeclock.delta_lookback_days', 90))->startOfDay(),
+                    $today->addDay()->endOfDay(),
+                    $changed,
+                    $bucket,
+                )
+            )
+        );
+
+        return array_map(fn (array $row) => TcpWorkSegment::fromArray($row), $rows);
     }
 
     private function cursor(Store $store): ?CarbonImmutable
