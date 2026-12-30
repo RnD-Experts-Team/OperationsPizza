@@ -6,6 +6,8 @@ use App\Models\Employee;
 use App\Models\EmployeeStore;
 use App\Models\HumanityLocation;
 use App\Models\Store;
+use App\Models\TcpWorkSegment as WorkSegmentRow;
+use App\Services\Tcp\Dto\TcpWorkSegment;
 use App\Services\Tcp\FakeTcpClient;
 use App\Services\Tcp\TcpWorkSegmentSync;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -161,5 +163,34 @@ class TcpSyncQuotaTest extends TestCase
         ));
 
         $this->assertSame(0, $segmentFetches, 'a quiet round must not page anyone segments');
+    }
+
+    public function test_a_busy_round_reads_every_store_in_one_call(): void
+    {
+        $this->primeCursors(spreadSeconds: 45);
+
+        foreach (range(1, 10) as $i) {
+            // Clocked out after midnight, which is still yesterday's shift.
+            $this->tcp->seedSegment(new TcpWorkSegment(
+                id: "S{$i}", employeeId: (string) (500 + $i), jobCodeId: null,
+                timeIn: '2026-09-07T16:28:00', timeOut: '2026-09-08T00:45:00',
+                updatedOn: now()->format('Y-m-d\TH:i:s'),
+            ));
+        }
+
+        $sync = app(TcpWorkSegmentSync::class);
+
+        foreach (Store::all() as $store) {
+            $sync->sync($store);
+        }
+
+        $reads = array_filter($this->tcp->calls, fn (array $call) => $call['op'] === 'listWorkSegments');
+        $this->assertCount(1, $reads);
+
+        foreach (range(1, 10) as $i) {
+            $row = WorkSegmentRow::query()->where('tcp_work_segment_id', "S{$i}")->sole();
+            $this->assertSame($i, (int) $row->store_id);
+            $this->assertSame('2026-09-08 00:45:00', $row->time_out->toDateTimeString());
+        }
     }
 }
